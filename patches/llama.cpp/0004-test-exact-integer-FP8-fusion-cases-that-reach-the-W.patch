@@ -1,0 +1,103 @@
+From eb8a4cd8fe14190e2a65c75d7120f8ac69d45fea Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:38:22 -0800
+Subject: [PATCH 4/6] test: exact-integer FP8 fusion cases that reach the WMMA
+ kernel (B-3)
+
+24 cases that must equal the CPU bit for bit. Red proof: swapping the K halves of the weight fragment in the RDNA 4 tile fails 24/24.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ tests/test-backend-ops.cpp | 69 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ca0e259d6..349fd4143 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8357,6 +8357,66 @@ struct test_mul_mat_fusion_w4a8 : public test_mul_mat_fusion {
+     }
+ };
+ 
++struct test_mul_mat_fusion_f8_exact : public test_mul_mat_fusion {
++    using test_mul_mat_fusion::test_mul_mat_fusion;
++    using test_mul_mat_fusion::build_graph;
++
++    std::string vars() override {
++        return "exact=1," + test_mul_mat_fusion::vars();
++    }
++
++    double max_nmse_err() override {
++        return 0.0;
++    }
++
++    double max_nmse_err(ggml_backend_t backend) override {
++        if (backend_has_feature(backend, "NATIVE_FP8")) {
++            return 5e-3;
++        }
++        return 0.0;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++
++            const int64_t n_per_row = t->ne[0];
++            const int64_t nrows     = ggml_nrows(t);
++            const int64_t nels      = ggml_nelements(t);
++
++            if (t->type == GGML_TYPE_F8_E4M3) {
++                std::vector<float> src(nels);
++                for (int64_t i1 = 0; i1 < nrows; i1++) {
++                    for (int64_t i0 = 0; i0 < n_per_row; i0++) {
++                        src[i1 * n_per_row + i0] = (float) (((i1 * 7 + i0 * 3 + i0 / 8) % 17) - 8);
++                    }
++                }
++
++                std::vector<uint8_t> dataq(ggml_row_size(t->type, nels));
++                ggml_quantize_chunk(GGML_TYPE_F8_E4M3, src.data(), dataq.data(), 0, nrows, n_per_row, nullptr);
++                ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
++            } else if (t->type == GGML_TYPE_F32) {
++                if (nels == 1) {
++                    const float v = 0.5f;
++                    ggml_backend_tensor_set(t, &v, 0, sizeof(v));
++                } else {
++                    std::vector<float> data(nels);
++                    for (int64_t i1 = 0; i1 < nrows; i1++) {
++                        for (int64_t i0 = 0; i0 < n_per_row; i0++) {
++                            data[i1 * n_per_row + i0] = (float) (((i1 * 5 + i0 * 11 + i0 / 16) % 15) - 7);
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
++                }
++            } else {
++                GGML_ABORT("fatal error");
++            }
++        }
++    }
++};
++
+ // GGML_OP_SUM
+ struct test_sum : public test_case {
+     const ggml_type type;
+@@ -13263,6 +13323,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             false, 1, 1, false, false, false, true, {1, 1}));
+     }
+ 
++    for (int rows : {128, 384}) {
++        for (int k : {64, 192, 320}) {
++            for (int n_tok : {9, 127, 128, 129}) {
++                test_cases.emplace_back(new test_mul_mat_fusion_f8_exact(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, n_tok, rows, k,
++                    false, 1, 1, false, false, false, true, {1, 1}));
++            }
++        }
++    }
++
+     for (ggml_type type : base_types) {
+         for (bool with_gate : {false, true}) {
+             for (bool use_id : {false, true}) {
+-- 
+2.56.1
+

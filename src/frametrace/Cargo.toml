@@ -1,0 +1,10 @@
+[package]
+name = "frametrace"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+doctest = false

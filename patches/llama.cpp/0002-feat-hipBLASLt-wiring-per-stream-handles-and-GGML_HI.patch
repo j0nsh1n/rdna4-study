@@ -1,0 +1,216 @@
+From f29bc34ef0143575b2c85214cb575e8fcf4a3077 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:23:59 -0800
+Subject: [PATCH 2/6] feat: hipBLASLt wiring, per-stream handles and
+ GGML_HIP_FP8_ROUTE switch (B0-1)
+
+Verified together with B0-2: gfx1201 build, test-backend-ops and test-fp8-known-answer, route unset and b0.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/common.cuh    | 16 +++++++++------
+ ggml/src/ggml-cuda/fp8.cuh       | 35 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu  | 13 +++++++-----
+ ggml/src/ggml-cuda/vendors/hip.h | 31 ++++++++++++++++++++++++++++
+ ggml/src/ggml-hip/CMakeLists.txt | 10 +++++++++
+ 5 files changed, 94 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 414177308..dd673b5cc 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -298,6 +298,10 @@ static const char * cu_get_error_str(CUresult err) {
+ #define AMD_WMMA_AVAILABLE
+ #endif // defined(AMD_WMMA_128B_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
+ 
++#if !defined(GGML_USE_MUSA) && (defined(GGML_HIP_HIPBLASLT) || (!defined(GGML_USE_HIP) && CUDART_VERSION >= 11080))
++#define GGML_CUDA_HAS_CUBLASLT
++#endif
++
+ // The Volta instructions are in principle available on Turing or newer but they are effectively unusable:
+ #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+ #define VOLTA_MMA_AVAILABLE
+@@ -1358,8 +1362,8 @@ struct ggml_backend_cuda_context {
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+-    cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
++#ifdef GGML_CUDA_HAS_CUBLASLT
++    cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+ #endif
+ 
+     int curr_stream_no = 0;
+@@ -1423,13 +1427,13 @@ struct ggml_backend_cuda_context {
+         return cublas_handles[device][curr_stream_no];
+     }
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
++#ifdef GGML_CUDA_HAS_CUBLASLT
+     cublasLtHandle_t cublaslt_handle() {
+-        if (cublaslt_handles[device] == nullptr) {
++        if (cublaslt_handles[device][curr_stream_no] == nullptr) {
+             ggml_cuda_set_device(device);
+-            CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));
++            CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device][curr_stream_no]));
+         }
+-        return cublaslt_handles[device];
++        return cublaslt_handles[device][curr_stream_no];
+     }
+ #endif
+ 
+diff --git a/ggml/src/ggml-cuda/fp8.cuh b/ggml/src/ggml-cuda/fp8.cuh
+index 0f692838f..60f9bc615 100644
+--- a/ggml/src/ggml-cuda/fp8.cuh
++++ b/ggml/src/ggml-cuda/fp8.cuh
+@@ -2,6 +2,41 @@
+ 
+ #include "common.cuh"
+ 
++#include <cctype>
++#include <cstdlib>
++
++enum class ggml_fp8_route { OFF, B0, B };
++
++// Parses GGML_HIP_FP8_ROUTE once; unset, "" or "off" give OFF.
++inline ggml_fp8_route ggml_cuda_fp8_route() {
++    static const ggml_fp8_route route = []() {
++        const char * env = getenv("GGML_HIP_FP8_ROUTE");
++        if (env == nullptr || env[0] == '\0') {
++            return ggml_fp8_route::OFF;
++        }
++        auto eq = [](const char * a, const char * b) {
++            for (; *a != '\0' && *b != '\0'; ++a, ++b) {
++                if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) {
++                    return false;
++                }
++            }
++            return *a == *b;
++        };
++        if (eq(env, "off")) {
++            return ggml_fp8_route::OFF;
++        }
++        if (eq(env, "b0")) {
++            return ggml_fp8_route::B0;
++        }
++        if (eq(env, "b")) {
++            return ggml_fp8_route::B;
++        }
++        GGML_LOG_WARN("%s: unknown GGML_HIP_FP8_ROUTE=%s (accepted: off, b0, b); using off\n", __func__, env);
++        return ggml_fp8_route::OFF;
++    }();
++    return route;
++}
++
+ bool ggml_cuda_mul_mat_fp8(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const ggml_tensor * weight_scale = nullptr);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b06df472d..8557cc3e3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -929,12 +929,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+             if (cublas_workspaces[i][j] != nullptr) {
+                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+             }
+-        }
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+-        if (cublaslt_handles[i] != nullptr) {
+-            CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
+-        }
++#ifdef GGML_CUDA_HAS_CUBLASLT
++            if (cublaslt_handles[i][j] != nullptr) {
++                CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i][j]));
++            }
+ #endif
++        }
+     }
+ }
+ 
+@@ -6889,6 +6889,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+         bool has_fp4 = false;
+         for (int id = 0; id < info.device_count; ++id) {
+             has_fp8 |= fp8_mma_hardware_available(info.devices[id].cc);
++#if defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
++            has_fp8 |= ggml_cuda_fp8_route() == ggml_fp8_route::B0 && GGML_CUDA_CC_IS_RDNA4(info.devices[id].cc);
++#endif
+             has_fp4 |= blackwell_mma_available(info.devices[id].cc);
+             if (has_fp8 && has_fp4) {
+                 break;
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index da159dea1..2e8b20634 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -51,6 +51,37 @@
+ #define cublasSgemmStridedBatched hipblasSgemmStridedBatched
+ #define cublasStatus_t hipblasStatus_t
+ #define cublasOperation_t hipblasOperation_t
++
++#if defined(GGML_HIP_HIPBLASLT)
++#include <hipblaslt/hipblaslt.h>
++
++#define cublasLtHandle_t hipblasLtHandle_t
++#define cublasLtCreate hipblasLtCreate
++#define cublasLtDestroy hipblasLtDestroy
++#define cublasLtMatmulDesc_t hipblasLtMatmulDesc_t
++#define cublasLtMatmulDescCreate hipblasLtMatmulDescCreate
++#define cublasLtMatmulDescDestroy hipblasLtMatmulDescDestroy
++#define cublasLtMatmulDescSetAttribute hipblasLtMatmulDescSetAttribute
++#define cublasLtMatrixLayout_t hipblasLtMatrixLayout_t
++#define cublasLtMatrixLayoutCreate hipblasLtMatrixLayoutCreate
++#define cublasLtMatrixLayoutDestroy hipblasLtMatrixLayoutDestroy
++#define cublasLtMatrixLayoutSetAttribute hipblasLtMatrixLayoutSetAttribute
++#define cublasLtMatmulPreference_t hipblasLtMatmulPreference_t
++#define cublasLtMatmulPreferenceCreate hipblasLtMatmulPreferenceCreate
++#define cublasLtMatmulPreferenceDestroy hipblasLtMatmulPreferenceDestroy
++#define cublasLtMatmulPreferenceSetAttribute hipblasLtMatmulPreferenceSetAttribute
++#define cublasLtMatmulHeuristicResult_t hipblasLtMatmulHeuristicResult_t
++#define cublasLtMatmulAlgoGetHeuristic hipblasLtMatmulAlgoGetHeuristic
++#define cublasLtMatmul hipblasLtMatmul
++#define CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT
++#define CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET
++#define CUBLASLT_MATMUL_DESC_TRANSA HIPBLASLT_MATMUL_DESC_TRANSA
++#define CUBLASLT_MATMUL_DESC_A_SCALE_POINTER HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER
++#define CUBLASLT_MATMUL_DESC_B_SCALE_POINTER HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER
++#define CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
++#define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
++#define CUDA_R_8F_E4M3 HIP_R_8F_E4M3
++#endif // GGML_HIP_HIPBLASLT
+ #define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
+ #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
+ #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 75d4d60e8..94e744d2b 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -46,6 +46,7 @@ endif()
+ find_package(hip     REQUIRED)
+ find_package(hipblas REQUIRED)
+ find_package(rocblas REQUIRED)
++find_package(hipblaslt QUIET)
+ 
+ if (GGML_HIP_RCCL)
+     find_package(rccl REQUIRED)
+@@ -121,6 +122,11 @@ if (NOT GGML_CUDA_FA)
+     add_compile_definitions(GGML_CUDA_NO_FA)
+ endif()
+ 
++if (hipblaslt_FOUND)
++    message(STATUS "hipBLASLt found")
++    add_compile_definitions(GGML_HIP_HIPBLASLT)
++endif()
++
+ if (CXX_IS_HIPCC)
+     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE CXX)
+     if (WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+@@ -142,3 +148,7 @@ if (GGML_HIP_RCCL)
+ endif()
+ 
+ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
++
++if (hipblaslt_FOUND)
++    target_link_libraries(ggml-hip PRIVATE roc::hipblaslt)
++endif()
+-- 
+2.56.1
+

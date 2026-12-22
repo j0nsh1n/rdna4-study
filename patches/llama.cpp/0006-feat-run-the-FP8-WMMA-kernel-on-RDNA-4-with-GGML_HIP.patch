@@ -1,0 +1,60 @@
+From c2fe363ac9beec2140eec5a7f0b490e289982ac2 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:38:22 -0800
+Subject: [PATCH 6/6] feat: run the FP8 WMMA kernel on RDNA 4 with
+ GGML_HIP_FP8_ROUTE=b (B-1)
+
+Verified on a clean ggml-hip build with ccache disabled, route unset and b: MUL_MAT 2694/2694, MUL_MAT_ID 1040/1040, MUL_MAT_FUSION 1629/1629, identical llama-cli text at temperature 0.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fp8.cu  | 11 ++++++++++-
+ ggml/src/ggml-cuda/fp8.cuh |  3 ++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fp8.cu b/ggml/src/ggml-cuda/fp8.cu
+index 3e3dbfb8e..d4aa884ea 100644
+--- a/ggml/src/ggml-cuda/fp8.cu
++++ b/ggml/src/ggml-cuda/fp8.cu
+@@ -595,7 +595,9 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+         const ggml_tensor * weight_scale) {
+     using namespace fp8_wmma;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    if (!GGML_CUDA_CC_IS_RDNA3(cc) || src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++    const bool rdna4 = GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_fp8_route() == ggml_fp8_route::B;
++    if ((!GGML_CUDA_CC_IS_RDNA3(cc) && !rdna4) ||
++            src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+             !weight_scale || weight_scale->type != GGML_TYPE_F32 || ggml_nelements(weight_scale) != 1 ||
+             !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+             src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+@@ -610,6 +612,13 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+     mul_mat_fp8_wmma<<<block_nums, NT, 0, ctx.stream()>>>(
+         (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, (const float *) weight_scale->data, M, N, K);
+     CUDA_CHECK(cudaGetLastError());
++    if (rdna4) {
++        static bool logged = false;
++        if (!logged) {
++            GGML_LOG_INFO("%s: FP8 x F32 WMMA kernel on RDNA 4\n", __func__);
++            logged = true;
++        }
++    }
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/fp8.cuh b/ggml/src/ggml-cuda/fp8.cuh
+index 60f9bc615..ed2c3fb0f 100644
+--- a/ggml/src/ggml-cuda/fp8.cuh
++++ b/ggml/src/ggml-cuda/fp8.cuh
+@@ -41,7 +41,8 @@ bool ggml_cuda_mul_mat_fp8(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const ggml_tensor * weight_scale = nullptr);
+ 
+-// HIP/RDNA 3 only: FP8 x F32 matmul with WMMA for more than 8 columns, the per-tensor scale applied in the epilogue.
++// HIP/RDNA 3, and RDNA 4 with GGML_HIP_FP8_ROUTE=b: FP8 x F32 matmul with WMMA for more than 8 columns, the per-tensor
++// scale applied in the epilogue.
+ // Returns false if the shape, layout or GPU does not fit.
+ bool ggml_cuda_mul_mat_fp8_wmma(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+-- 
+2.56.1
+

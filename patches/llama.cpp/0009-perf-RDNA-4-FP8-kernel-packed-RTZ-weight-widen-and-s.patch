@@ -1,0 +1,108 @@
+From bdd4fe521e3819e315dd07c07e9e150bcbe21a28 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:57:29 -0800
+Subject: [PATCH 09/10] perf: RDNA 4 FP8 kernel, packed RTZ weight widen and
+ scalar-base loads
+
+Two edits to the gfx12 branch of mul_mat_fp8_wmma (routes b and b3):
+- Weights go F32 -> F16 with v_cvt_pk_rtz_f16_f32 (one instruction per pair
+  instead of two). Every non-NaN E4M3 value is exact in F16, so rounding mode
+  cannot change them; NaN bytes are checked on the card by the P1 harness.
+- Loads use a block-uniform 64-bit base plus u32 lane byte offsets. An empty
+  asm on each offset stops LICM from rebuilding 64-bit per-lane pointers.
+  The launcher refuses shapes with BN*K*4 >= 2^32.
+
+Listing (gfx1201, ROCm 10.2 clang -O3, b3 loop): 213 -> 182 instructions,
+VALU 124 -> 96, 0 -> 10 of 10 loads scalar-base, 12 vector address adds and
+6 carry waits gone, 239 -> 235 VGPRs. Output and speed not yet measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fp8.cu | 37 +++++++++++++++++++++++++++++--------
+ 1 file changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fp8.cu b/ggml/src/ggml-cuda/fp8.cu
+index 3173a2ca3..f0597d4d7 100644
+--- a/ggml/src/ggml-cuda/fp8.cu
++++ b/ggml/src/ggml-cuda/fp8.cu
+@@ -344,12 +344,13 @@ static __device__ __forceinline__ fp8_half8_t fp8_lds_frag8(const uint32_t * p)
+     return __builtin_bit_cast(fp8_half8_t, *(const fp8_u32x4_t *) p);
+ }
+ 
+-// Every E4M3 value is exact in F16, so gfx12 widens in hardware instead of the shift trick. `hi` picks bytes 2 and 3 and
+-// has to be a compile-time constant, hence the template parameter.
++// Every E4M3 value is exact in F16, so gfx12 widens in hardware instead of the shift trick, and the rounding mode of the
++// F32 -> F16 step cannot matter: the packed round-toward-zero convert does it in one instruction instead of two. `hi`
++// picks bytes 2 and 3 and has to be a compile-time constant, hence the template parameter.
+ template <bool hi>
+ static __device__ __forceinline__ uint32_t fp8_widen_gfx12(const uint32_t word) {
+     const auto f = __builtin_amdgcn_cvt_pk_f32_fp8(word, hi);
+-    return fp8_pack_half2(f[0], f[1]);
++    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(f[0], f[1]));
+ }
+ #endif // defined(RDNA4)
+ 
+@@ -504,14 +505,23 @@ static __global__ void __launch_bounds__(fp8_wmma::NT) mul_mat_fp8_wmma(
+     const int wm0  = (wave % WAM)*WM;
+     const int wn0  = (wave / WAM)*WN;
+ 
++    // A block-uniform 64-bit base plus unsigned 32-bit byte offsets per lane lets the loads use scalar-base addressing
++    // with no 64-bit vector address math in the loop. The launcher keeps every offset below 2^32.
+     const int arow0 = tid/CA;
+-    const uint8_t * wbase = w + int64_t(m0 + arow0)*K + (tid % CA)*16;
++    const uint8_t * wblk = w + int64_t(m0)*K;
++    const uint8_t * yblk = (const uint8_t *) (y + int64_t(n0)*K);
++    uint32_t woff[SA];
++#pragma unroll
++    for (int i = 0; i < SA; ++i) {
++        woff[i] = uint32_t(arow0 + i*RA)*uint32_t(K) + uint32_t(tid % CA)*16;
++    }
+     uint32_t * adst0 = sa + (arow0*S + (tid % CA)*16)/2;
+-    const float * ybase[SB];
++    uint32_t yoff[SB];
+ #pragma unroll
+     for (int i = 0; i < SB; ++i) {
+         // columns past N read the last column; their results are not stored
+-        ybase[i] = y + int64_t(min(n0 + tid/CB + i*RB, N - 1))*K + (tid % CB)*8;
++        const uint32_t row = uint32_t(min(n0 + tid/CB + i*RB, N - 1) - n0);
++        yoff[i] = (row*uint32_t(K) + uint32_t(tid % CB)*8)*uint32_t(sizeof(float));
+     }
+     uint32_t * bdst0 = sb + ((tid/CB)*S + (tid % CB)*8)/2;
+ 
+@@ -520,13 +530,19 @@ static __global__ void __launch_bounds__(fp8_wmma::NT) mul_mat_fp8_wmma(
+     float4       yv[2*SB];
+ 
+     auto load = [&](const int k) __attribute__((always_inline)) {
++        const uint8_t * wk = wblk + k;
++        const uint8_t * yk = yblk + int64_t(k)*int64_t(sizeof(float));
++        // The empty asm makes each lane offset look new every iteration, so LICM cannot fold base + offset into a
++        // loop-invariant 64-bit per-lane pointer, which brings the vector address adds back.
+ #pragma unroll
+         for (int i = 0; i < SA; ++i) {
+-            wv[i] = *(const fp8_u32x4_t *) (wbase + int64_t(i*RA)*K + k);
++            asm volatile("" : "+v"(woff[i]));
++            wv[i] = *(const fp8_u32x4_t *) (wk + woff[i]);
+         }
+ #pragma unroll
+         for (int i = 0; i < SB; ++i) {
+-            const float4 * src = (const float4 *) (ybase[i] + k);
++            asm volatile("" : "+v"(yoff[i]));
++            const float4 * src = (const float4 *) (yk + yoff[i]);
+             yv[2*i]     = src[0];
+             yv[2*i + 1] = src[1];
+         }
+@@ -621,6 +637,11 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+             !ggml_cuda_is_aligned(src0, 16) || !ggml_cuda_is_aligned(src1, 16)) {
+         return false;
+     }
++    // the RDNA 4 kernel's per-lane load offsets are 32-bit: BN activation rows of K floats (weights: BM rows of K bytes)
++    static_assert(BM <= BN*int(sizeof(float)), "weight offsets must not outgrow activation offsets");
++    if (rdna4 && int64_t(BN)*src0->ne[0]*int64_t(sizeof(float)) >= (int64_t(1) << 32)) {
++        return false;
++    }
+     const int M = src0->ne[1];
+     const int K = src0->ne[0];
+     const int N = src1->ne[1];
+-- 
+2.56.1
+

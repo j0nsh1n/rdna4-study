@@ -36,13 +36,13 @@
 # process group and to its systemd scope, KILL 0.5 s later; an unreadable or non-numeric hotspot is a stop too; also stopped at 100 C of the memory
 # temperature (temp3; an unreadable memory sensor is only a WARNING); a guard that dies mid-job stops the job at once: GUARD LOST, exit 10), no game running (a game found: wait up to 10 min, then skip the
 # job, exit 7). Before every job the LACT profile must be the expected one (LLM_EXPECT_PROFILE; "Testing" for the old modes, "Default" for the r4* modes of round 4, which also checks the
-# overclock settings: 374 W cap, +150 MHz offset, -50 mV) and the card configuration unchanged, else all GPU
+# overclock settings: 330 W cap, +150 MHz offset, 0 mV, owner 2026-12-08; was 374 W and -40 mV, which gave wrong FP8 results) and the card configuration unchanged, else all GPU
 # work stops. current_uclk (memory clock) is logged before and after every job; a job whose memory clock differs from
 # the run's first reading is labelled with it and never merged with the others. The script never changes LACT, sysfs
 # power or clock files, or the performance level.
 # Test hooks (read only with LLM_SELFTEST=1): LLM_RUN_DIR LLM_LOCK LLM_MEMINFO LLM_PROC LLM_LACT_CONFIG LLM_HOT_FILE
 # LLM_UCLK_FILE LLM_LOCK_WAIT LLM_GAME_WAIT LLM_GUARD_C LLM_GUARD_MS LLM_HOT_WAIT LLM_MEM_CAP LLM_BIG_CAP LLM_CARDCFG_FILE LLM_MEM_FILE
-# LLM_GUARD_MEM_C.
+# LLM_GUARD_MEM_C LLM_KLOG_FILE LLM_ST_BETWEEN.
 # Expected LACT profile: LLM_EXPECT_PROFILE (a real setting, not a test hook). Default: "Default" for modes starting with r4, else "Testing". LACT's
 # profile "Default" is the daemon's top-level setting: current_profile is null in /etc/lact/config.yaml (read only; `lact cli profile get` agrees).
 # Memory cap: one owner-approved exception: the job named r8x-ref-* (the exact 8B reference run, round 4 follow-up) runs under MemoryMax=16G
@@ -52,7 +52,8 @@
 # BEFORE this cap existed.
 # Exit codes of a GPU job: 0 ok, 3 profile or configuration changed (all GPU work stopped), 4 hotspot too high to
 # start, 5 below 8 GB available, 6 lock wait timed out, 7 a game is running, 8 stopped at the hotspot limit, 9 no memory
-# cap available (job not started), 10 the thermal guard is missing, stale or failed to start (job not started or stopped), 137 killed before its time limit (the memory cap). The checks
+# cap available (job not started), 10 the thermal guard is missing, stale or failed to start (job not started or stopped), 11 the
+# driver logged a reset of this card since the run started, or the kernel log is unreadable (all GPU work stopped), 137 killed before its time limit (the memory cap). The checks
 # run twice: before the lock wait (which may wait for a game or a cool-down) and again after the lock is acquired
 # (no waiting there: the job is not started and the lock is released).
 set -uo pipefail
@@ -64,7 +65,8 @@ cd "$ROOT" || exit 2
 SELFTEST=0
 [[ ${LLM_SELFTEST:-} == 1 ]] && SELFTEST=1
 TEST_HOOKS=(LLM_RUN_DIR LLM_LOCK LLM_MEMINFO LLM_PROC LLM_LACT_CONFIG LLM_HOT_FILE LLM_UCLK_FILE LLM_LOCK_WAIT
-    LLM_GAME_WAIT LLM_GUARD_C LLM_GUARD_MS LLM_HOT_WAIT LLM_MEM_CAP LLM_BIG_CAP LLM_CARDCFG_FILE LLM_MEM_FILE LLM_GUARD_MEM_C)
+    LLM_GAME_WAIT LLM_GUARD_C LLM_GUARD_MS LLM_HOT_WAIT LLM_MEM_CAP LLM_BIG_CAP LLM_CARDCFG_FILE LLM_MEM_FILE LLM_GUARD_MEM_C LLM_KLOG_FILE
+    LLM_ST_BETWEEN)
 hook() {
     if ((SELFTEST)) && [[ -n ${!1:-} ]]; then printf '%s\n' "${!1}"; else printf '%s\n' "$2"; fi
 }
@@ -125,6 +127,7 @@ source "$CARD_ENV"
 CARD_ID="$(cat "$DRM_DEVICE/vendor" 2>/dev/null):$(cat "$DRM_DEVICE/device" 2>/dev/null)"
 [[ $CARD_ID == 0x1002:0x7550 ]] || { echo "study-llm: $DRM_DEVICE is PCI $CARD_ID, not the RX 9070 XT" >&2; exit 2; }
 export DRM_DEVICE HWMON HIP_VISIBLE_DEVICES=$HIP_INDEX
+CARD_BDF=$(basename -- "$(readlink -f -- "$DRM_DEVICE")")
 
 RUN_DIR=${LLM_RUN:-}
 [[ -n $RUN_DIR ]] || RUN_DIR=$(hook LLM_RUN_DIR "$ROOT/runs/$(date -u +%Y%m%dT%H%M%SZ)-llm")
@@ -151,6 +154,15 @@ uclk_mhz() {
     f=$(hook LLM_UCLK_FILE "")
     if [[ -n $f ]]; then cat "$f"; else od -An -tu2 -j58 -N2 "$DRM_DEVICE/gpu_metrics" 2>/dev/null | tr -d ' '; fi
 }
+# Reset lines of this card in this boot's kernel log (other devices' timeouts do not count). The boot may already hold
+# older resets, so counts are compared with the run's first reading. Prints nothing and fails when the log is unreadable.
+reset_count() {
+    local f klog
+    f=$(hook LLM_KLOG_FILE "")
+    if [[ -n $f ]]; then klog=$(cat -- "$f") || return 1; else klog=$(journalctl -k -b --no-pager 2>/dev/null) || return 1; fi
+    grep -F "amdgpu $CARD_BDF:" <<<"$klog" | grep -ciE 'ring .*timeout|GPU reset|VRAM is lost|device lost'
+    return 0
+}
 lact_profile() {
     local v
     [[ -r $LACT_CONFIG ]] || { echo unreadable; return; }
@@ -166,10 +178,22 @@ export LLM_EXPECT_PROFILE=$EXPECT_PROFILE
 profile_settings_wrong() {
     local c
     c=$(card_config)
+    # opt-in stock check (LLM_CHECK_STOCK=1, profile Testing): whole phrases only, since a bare 0Mhz or 0mV also matches
+    # 150Mhz, -40mV and the OD_RANGE text
+    if [[ ${LLM_CHECK_STOCK:-} == 1 && $EXPECT_PROFILE == Testing ]]; then
+        [[ $c == *"power1_cap=317000000 "* ]] || echo "power cap is not 317 W"
+        [[ $c == *"perf_level=auto "* ]] || echo "performance level is not auto"
+        [[ $c == *"OD_SCLK_OFFSET: 0Mhz "* ]] || echo "core offset is not 0 MHz"
+        [[ $c == *"OD_MCLK: 0: 97Mhz 1: 1259MHz "* ]] || echo "memory clock range is not stock (max 1259 MHz)"
+        [[ "$c " == *"OD_VDDGFX_OFFSET: 0mV "* ]] || echo "voltage offset is not 0 mV"
+        return 0
+    fi
     [[ $EXPECT_PROFILE == Default ]] || return 0
-    [[ $c == *"power1_cap=374000000"* ]] || echo "power cap is not 374 W"
-    [[ $c == *"150Mhz"* ]] || echo "core offset is not +150 MHz"
-    [[ $c == *"-50mV"* ]] || echo "voltage offset is not -50 mV"
+    [[ $c == *"power1_cap=330000000 "* ]] || echo "power cap is not 330 W"
+    [[ $c == *"perf_level=auto "* ]] || echo "performance level is not auto"
+    [[ $c == *"OD_SCLK_OFFSET: 150Mhz "* ]] || echo "core offset is not +150 MHz"
+    [[ $c == *"OD_MCLK: 0: 97Mhz 1: 1409MHz "* ]] || echo "memory clock range is not the overclock (max 1409 MHz)"
+    [[ "$c " == *"OD_VDDGFX_OFFSET: 0mV "* ]] || echo "voltage offset is not 0 mV"
     return 0
 }
 card_config() {
@@ -184,6 +208,15 @@ snap() {
 }
 CONFIG0=$(card_config)
 RUN_UCLK=$(uclk_mhz)
+# The locked job is a new process: it gets the run's baseline from the parent instead of reading its own.
+if [[ -n ${LLM_RUN_RESETS+x} ]]; then RUN_RESETS=$LLM_RUN_RESETS; else RUN_RESETS=$(reset_count) || RUN_RESETS=""; fi
+# Non-empty when the card was reset since the run started (or the kernel log cannot be read): the reason, for the summary.
+reset_since_start() {
+    local n
+    n=$(reset_count) || { echo "the kernel log is unreadable"; return; }
+    [[ -n $RUN_RESETS ]] || { echo "the kernel log was unreadable when the run started"; return; }
+    ((n > RUN_RESETS)) && echo "driver reset lines $RUN_RESETS -> $n"
+}
 
 # ---------------------------------------------------------------------------------------------------------------
 # Is a game running? /proc only, nothing is signalled (copied from study-home.sh; that file is too large to source).
@@ -232,6 +265,11 @@ if [[ ${1:-} == __locked ]]; then
         echo "NOT STARTED: card configuration changed since the start of the run, seen after the lock wait" >>"$log"
         exit 3
     fi
+    reset=$(reset_since_start)
+    if [[ -n $reset ]]; then
+        echo "NOT STARTED: GPU RESET or unreadable kernel log since the run started ($reset), seen after the lock wait" >>"$log"
+        exit 11
+    fi
     if (($(avail_gb) < 8)); then
         echo "NOT STARTED: below 8 GB available memory after the lock wait ($(avail_gb) GB)" >>"$log"
         exit 5
@@ -263,6 +301,19 @@ if [[ ${1:-} == __locked ]]; then
     t0=$(date +%s.%N)
     # the job's own scope has a name the guard knows, so a stop reaches every process in it, setsid children included
     SCOPE="llmjob-$$-$(date +%s%N).scope"
+    # the job has no thermal guard any more: TERM to its process group and its scope, KILL 0.5 s later if it is still there
+    end_job_group() {
+        kill -TERM -- "-$jp" 2>/dev/null || kill -TERM "$jp" 2>/dev/null
+        systemctl --user kill --signal=TERM --kill-whom=all "$SCOPE" >/dev/null 2>&1 &
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$jp" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "$jp" 2>/dev/null; then
+            kill -KILL -- "-$jp" 2>/dev/null || kill -KILL "$jp" 2>/dev/null
+        fi
+        systemctl --user kill --signal=KILL --kill-whom=all "$SCOPE" >/dev/null 2>&1
+    }
     nice -n 10 timeout --signal=TERM --kill-after=20 "$tmo" "${CAPRUN[@]}" --unit="${SCOPE%.scope}" "$@" >>"$log" 2>&1 &
     jp=$!
     "$WATCH" guard --pid "$jp" --hot-file "$(hook LLM_HOT_FILE "$HWMON/temp2_input")" --stop-hot "$GUARD_C" --period-ms "$GUARD_MS" \
@@ -277,8 +328,15 @@ if [[ ${1:-} == __locked ]]; then
         grc=$?
         if ((grc != 0 && grc != 8)); then
             echo "THERMAL GUARD FAILED TO START (exit $grc): the job was stopped (PID $jp)" >>"$log"
-            kill -TERM "$jp" 2>/dev/null
+            end_job_group
             wait "$jp" 2>/dev/null
+            {
+                echo "hotspot_max=unreadable"
+                echo "thermal_stop=0"
+                echo "uclk_after=$(uclk_mhz)"
+                echo "guard_ms=$GUARD_MS guard_exit=$grc guard_lost=1"
+                echo "exit=10"
+            } >>"$meta"
             exit 10
         fi
     fi
@@ -294,16 +352,7 @@ if [[ ${1:-} == __locked ]]; then
             if ((grc != 0 && grc != 8)) && kill -0 "$jp" 2>/dev/null; then
                 guard_lost=1
                 echo "GUARD LOST: the thermal guard ended with status $grc while the job ran; the job is being stopped (PID $jp, scope $SCOPE)" >>"$log"
-                kill -TERM -- "-$jp" 2>/dev/null || kill -TERM "$jp" 2>/dev/null
-                systemctl --user kill --signal=TERM --kill-whom=all "$SCOPE" >/dev/null 2>&1 &
-                for _ in 1 2 3 4 5 6 7 8 9 10; do
-                    kill -0 "$jp" 2>/dev/null || break
-                    sleep 0.05
-                done
-                if kill -0 "$jp" 2>/dev/null; then
-                    kill -KILL -- "-$jp" 2>/dev/null || kill -KILL "$jp" 2>/dev/null
-                fi
-                systemctl --user kill --signal=KILL --kill-whom=all "$SCOPE" >/dev/null 2>&1
+                end_job_group
             fi
             wait "$jp"
             rc=$?
@@ -354,6 +403,14 @@ gpu_job() {
     if ((STOPPED)); then
         sum "- $name: NOT RUN (GPU work stopped earlier)"
         return 3
+    fi
+    local reset
+    reset=$(reset_since_start)
+    if [[ -n $reset ]]; then
+        sum "- $name: NOT RUN: GPU RESET or unreadable kernel log since the run started ($reset): all further GPU work stopped"
+        STOPPED=1
+        FAILED=1
+        return 11
     fi
     if ! ensure_watch; then
         sum "- $name: NOT RUN: the thermal guard (watch_card) could not be built; a GPU job never runs without it"
@@ -409,7 +466,7 @@ gpu_job() {
     } >"$log"
     local cap=$MEM_CAP
     [[ $name == r8x-ref-* ]] && cap=$BIG_CAP
-    LLM_CAP_THIS_JOB="$cap" LLM_CONFIG0="$CONFIG0" flock -w "$LOCK_WAIT" -E 6 "$GPU_LOCK" "$SELF" __locked "$log" "$meta" "$tmo" "$hlim" "$@"
+    LLM_CAP_THIS_JOB="$cap" LLM_CONFIG0="$CONFIG0" LLM_RUN_RESETS="$RUN_RESETS" flock -w "$LOCK_WAIT" -E 6 "$GPU_LOCK" "$SELF" __locked "$log" "$meta" "$tmo" "$hlim" "$@"
     rc=$?
     echo "# end $(date -u +%Y-%m-%dT%H:%M:%SZ) exit $rc" >>"$log"
     if ((rc == 6)); then
@@ -417,12 +474,13 @@ gpu_job() {
         FAILED=1
         return 6
     fi
-    if ((rc >= 3 && rc <= 10)) && grep -q '^NOT STARTED' "$log"; then
+    if ((rc >= 3 && rc <= 11)) && grep -q '^NOT STARTED' "$log"; then
         sum "- $name: NOT RUN after the lock wait: $(grep -m1 '^NOT STARTED' "$log" | cut -d: -f2-)"
         FAILED=1
-        ((rc == 3)) && STOPPED=1
+        ((rc == 3 || rc == 11)) && STOPPED=1
         return "$rc"
     fi
+    reset=$(reset_since_start)
     h=$(hotspot_c)
     ((h > HOTTEST)) && HOTTEST=$h
     local ub ua label=""
@@ -433,7 +491,13 @@ gpu_job() {
         echo "uclk_label=$label" >>"$meta"
         sum "- $name: MEMORY CLOCK $label differs from the run's first reading ($RUN_UCLK): its bandwidth rows are quoted separately, never merged"
     fi
-    if ((rc == 0)); then
+    if [[ -n $reset ]]; then
+        sum "- $name: GPU RESET or unreadable kernel log during the job ($reset), job exit $rc: all further GPU work stopped"
+        echo "gpu_reset=$reset" >>"$meta"
+        STOPPED=1
+        FAILED=1
+        rc=11
+    elif ((rc == 0)); then
         sum "- $name: ok (memory clock $ub MHz, hotspot max $(sed -n 's/^hotspot_max=//p' "$meta") C)"
     elif ((rc == 8)); then
         sum "- $name: STOPPED at the hotspot limit ($GUARD_C C)"
@@ -482,6 +546,8 @@ if [[ ${1:-} == __gatejob ]]; then
     gpu_job "$@"
     rc=$?
     echo "RC1=$rc STOPPED=$STOPPED"
+    between=$(hook LLM_ST_BETWEEN "")
+    [[ -n $between ]] && sh -c "$between"
     gpu_job "$1-next" "$2" 5 true
     echo "RC2=$? STOPPED=$STOPPED"
     cat "$SUMMARY"
@@ -848,6 +914,45 @@ phase_selftest() {
     grep -q "^exit=0" "$ST/c0-control/job-ok.meta" || { echo "  WRONG control-ok: no meta"; ST_FAIL=1; }
     grep -q "memory clock 1408" "$ST/c0-control/summary.md" || { echo "  WRONG control-ok: summary lacks the memory clock"; ST_FAIL=1; }
 
+    # break 1r: the driver logs a reset during the job: this job is marked, the next one is not run
+    st_reset
+    printf 'amdgpu %s: ring gfx_0.0.0 timeout (older reset in this boot)\n' "$CARD_BDF" >"$ST/klog"
+    ST_ENV=(LLM_KLOG_FILE="$ST/klog")
+    st_job "$ST/b1r-reset" job-reset 70 20 sh -c "echo 'amdgpu $CARD_BDF: GPU reset begin!' >> '$ST/klog'"
+    grep -q "RC1=11 STOPPED=1" "$ST/b1r-reset/out.txt" && grep -q "RC2=3 STOPPED=1" "$ST/b1r-reset/out.txt" && rc=ok || rc=missing
+    st_expect "break1r-reset-stop" ok "$rc" "a reset line appears during a job that exits 0: that job exits 11, the next is NOT RUN"
+    grep -q "GPU RESET or unreadable kernel log during the job (driver reset lines 1 -> 2), job exit 0" "$ST/b1r-reset/summary.md" &&
+        ! grep -q "job-reset: ok" "$ST/b1r-reset/summary.md" && rc=ok || rc=missing
+    st_expect "break1r-reset-summary" ok "$rc" "and the summary names the reset, with no 'ok' line for that job"
+    # break 1s: a reset logged after a job ended, before the next one starts: the next job is NOT RUN
+    st_reset
+    : >"$ST/klog"
+    ST_ENV=(LLM_KLOG_FILE="$ST/klog" LLM_ST_BETWEEN="echo 'amdgpu $CARD_BDF: device lost from bus!' >> '$ST/klog'")
+    st_job "$ST/b1s-between" job-between 70 20 true
+    grep -q "RC1=0 STOPPED=0" "$ST/b1s-between/out.txt" && grep -q "RC2=11 STOPPED=1" "$ST/b1s-between/out.txt" &&
+        grep -q "job-between-next: NOT RUN: GPU RESET" "$ST/b1s-between/summary.md" && rc=ok || rc=missing
+    st_expect "break1s-reset-between" ok "$rc" "a 'device lost' line logged between two jobs: the second is NOT RUN (exit 11)"
+    # break 1t: the kernel log cannot be read: no job runs
+    st_reset
+    ST_ENV=(LLM_KLOG_FILE="$ST/no-such-klog")
+    st_job "$ST/b1t-noklog" job-noklog 70 20 true
+    grep -q "RC1=11 STOPPED=1" "$ST/b1t-noklog/out.txt" && grep -q "kernel log is unreadable" "$ST/b1t-noklog/summary.md" && rc=ok || rc=missing
+    st_expect "break1t-unreadable-klog" ok "$rc" "an unreadable kernel log: the job is NOT RUN (exit 11), never treated as zero resets"
+    # control: timeouts of other devices (another GPU, USB) do not count
+    st_reset
+    : >"$ST/klog"
+    ST_ENV=(LLM_KLOG_FILE="$ST/klog")
+    st_job "$ST/c1s-otherdev" job-otherdev 70 20 sh -c "printf '%s\n' 'amdgpu 0000:7a:00.0: ring gfx_0.0.0 timeout' 'xhci_hcd 0000:05:00.0: ring 2 timeout' >> '$ST/klog'"
+    grep -q "RC1=0 STOPPED=0" "$ST/c1s-otherdev/out.txt" && grep -q "RC2=0 STOPPED=0" "$ST/c1s-otherdev/out.txt" && rc=ok || rc=missing
+    st_expect "control-other-device" ok "$rc" "timeouts logged by another GPU and a USB controller: both jobs run"
+    # control: the older reset alone (already in the log before the job) does not stop the run
+    st_reset
+    printf 'amdgpu %s: ring gfx_0.0.0 timeout (older reset in this boot)\n' "$CARD_BDF" >"$ST/klog"
+    ST_ENV=(LLM_KLOG_FILE="$ST/klog")
+    st_job "$ST/c1r-oldreset" job-oldreset 70 20 true
+    grep -q "RC2=0 STOPPED=0" "$ST/c1r-oldreset/out.txt" && rc=ok || rc=missing
+    st_expect "control-old-reset" ok "$rc" "a reset from before the job: both jobs run"
+
     # break 1: a fake /proc with a card client named GameThread
     st_reset
     mkdir -p "$ST/proc/5001/fdinfo"
@@ -890,13 +995,13 @@ phase_selftest() {
     st_expect "break4-lact-stop" ok "$rc" "profile Default: the next job is NOT RUN (exit 3), all GPU work stopped"
 
     # break 4b (round 4): the expected profile is a setting. "Default" is LACT's top-level setting, current_profile null in the file.
-    local goodcfg='lact_profile=Default power1_cap=374000000 perf_level=auto OD_SCLK_OFFSET: 150Mhz OD_MCLK: 0: 97Mhz 1: 1409MHz OD_VDDGFX_OFFSET: -50mV'
+    local goodcfg='lact_profile=Default power1_cap=330000000 perf_level=auto OD_SCLK_OFFSET: 150Mhz OD_MCLK: 0: 97Mhz 1: 1409MHz OD_VDDGFX_OFFSET: 0mV'
     st_reset
     printf 'current_profile: null\n' >"$ST/lact.yaml"
     printf '%s\n' "$goodcfg" >"$ST/cardcfg"
     ST_ENV=(LLM_EXPECT_PROFILE=Default LLM_CARDCFG_FILE="$ST/cardcfg")
     st_job "$ST/b4b-ctl" job-def 70 20 true
-    st_expect "default-control" 0 "$?" "expected Default, profile null (LACT's Default), 374 W and the overclock offsets: the job runs, exit 0"
+    st_expect "default-control" 0 "$?" "expected Default, profile null (LACT's Default), 330 W and the overclock settings: the job runs, exit 0"
     st_reset
     printf 'current_profile: Testing\n' >"$ST/lact.yaml"
     printf '%s\n' "$goodcfg" >"$ST/cardcfg"
@@ -909,16 +1014,31 @@ phase_selftest() {
     st_expect "break4b-default-when-testing-expected" 3 "$?" "expected Testing (old modes), profile Default: NOT RUN, exit 3"
     st_reset
     printf 'current_profile: null\n' >"$ST/lact.yaml"
-    printf '%s\n' "${goodcfg/374000000/317000000}" >"$ST/cardcfg"
+    printf '%s\n' "${goodcfg/330000000/317000000}" >"$ST/cardcfg"
     ST_ENV=(LLM_EXPECT_PROFILE=Default LLM_CARDCFG_FILE="$ST/cardcfg")
     st_job "$ST/b4b-cap" job-def4 70 20 true
     st_expect "break4b-power-cap" 3 "$?" "profile Default but the power cap reads 317 W: NOT RUN, exit 3"
     st_reset
     printf 'current_profile: null\n' >"$ST/lact.yaml"
-    printf '%s\n' "${goodcfg/-50mV/0mV}" >"$ST/cardcfg"
+    printf '%s\n' "${goodcfg/0mV/-40mV}" >"$ST/cardcfg"
     ST_ENV=(LLM_EXPECT_PROFILE=Default LLM_CARDCFG_FILE="$ST/cardcfg")
     st_job "$ST/b4b-volt" job-def5 70 20 true
-    st_expect "break4b-voltage" 3 "$?" "profile Default but the voltage offset is not -50 mV: NOT RUN, exit 3"
+    st_expect "break4b-voltage" 3 "$?" "profile Default but the voltage offset reads -40 mV: NOT RUN, exit 3"
+    local bad name
+    for bad in "OD_SCLK_OFFSET: -150Mhz|sclk-neg" "1: 1259MHz|mclk" "perf_level=manual|perf"; do
+        name=${bad#*|}
+        bad=${bad%|*}
+        st_reset
+        printf 'current_profile: null\n' >"$ST/lact.yaml"
+        case $name in
+        sclk-neg) printf '%s\n' "${goodcfg/OD_SCLK_OFFSET: 150Mhz/$bad}" >"$ST/cardcfg" ;;
+        mclk) printf '%s\n' "${goodcfg/1: 1409MHz/$bad}" >"$ST/cardcfg" ;;
+        perf) printf '%s\n' "${goodcfg/perf_level=auto/$bad}" >"$ST/cardcfg" ;;
+        esac
+        ST_ENV=(LLM_EXPECT_PROFILE=Default LLM_CARDCFG_FILE="$ST/cardcfg")
+        st_job "$ST/b4b-$name" "job-def-$name" 70 20 true
+        st_expect "break4b-$name" 3 "$?" "profile Default but '$bad' is read back: NOT RUN, exit 3"
+    done
     st_reset
     printf 'current_profile: null\n' >"$ST/lact.yaml"
     printf '%s\n' "$goodcfg" >"$ST/cardcfg"
@@ -926,6 +1046,54 @@ phase_selftest() {
     st_job "$ST/b4b-switch" job-def6 70 20 sh -c "printf 'current_profile: Testing\n' > '$ST/lact.yaml'"
     grep -q "RC2=3 STOPPED=1" "$ST/b4b-switch/out.txt" && rc=ok || rc=missing
     st_expect "break4b-switch-during-run" ok "$rc" "profile switched to Testing during a Default run: the next job is NOT RUN, all GPU work stopped"
+
+    # stock check (LLM_CHECK_STOCK=1): the stock settings run; the overclock's memory clock or a core offset is refused
+    local stockcfg='lact_profile=Testing power1_cap=317000000 perf_level=auto OD_SCLK_OFFSET: 0Mhz OD_MCLK: 0: 97Mhz 1: 1259MHz OD_VDDGFX_OFFSET: 0mV'
+    st_reset
+    printf '%s\n' "$stockcfg" >"$ST/cardcfg"
+    ST_ENV=(LLM_CHECK_STOCK=1 LLM_CARDCFG_FILE="$ST/cardcfg")
+    st_job "$ST/s1-ctl" job-stock 70 20 true
+    st_expect "stock-control" 0 "$?" "LLM_CHECK_STOCK=1, stock settings (317 W, auto, 0 MHz, 97/1259 MHz, 0 mV): the job runs, exit 0"
+    st_reset
+    printf '%s\n' "${stockcfg/1259MHz/1409MHz}" >"$ST/cardcfg"
+    ST_ENV=(LLM_CHECK_STOCK=1 LLM_CARDCFG_FILE="$ST/cardcfg")
+    st_job "$ST/s2-mclk" job-stock2 70 20 true
+    st_expect "stock-refuse-mclk" 3 "$?" "LLM_CHECK_STOCK=1, OD_MCLK max 1409 MHz (overclock): NOT RUN, exit 3"
+    grep -q "NOT RUN: the card settings do not match 'Testing' (memory clock range is not stock" "$ST/s2-mclk/summary.md" && [[ ! -e $ST/s2-mclk/job-stock2.log ]] && rc=ok || rc=missing
+    st_expect "stock-refuse-mclk-not-started" ok "$rc" "the summary names the memory clock range and no job log was written (job not started)"
+    st_reset
+    printf '%s\n' "${stockcfg/OD_SCLK_OFFSET: 0Mhz/OD_SCLK_OFFSET: 150Mhz}" >"$ST/cardcfg"
+    ST_ENV=(LLM_CHECK_STOCK=1 LLM_CARDCFG_FILE="$ST/cardcfg")
+    st_job "$ST/s3-sclk" job-stock3 70 20 true
+    st_expect "stock-refuse-sclk" 3 "$?" "LLM_CHECK_STOCK=1, OD_SCLK_OFFSET 150 MHz (overclock): NOT RUN, exit 3"
+    grep -q "NOT RUN: the card settings do not match 'Testing' (core offset is not 0 MHz" "$ST/s3-sclk/summary.md" && [[ ! -e $ST/s3-sclk/job-stock3.log ]] && rc=ok || rc=missing
+    st_expect "stock-refuse-sclk-not-started" ok "$rc" "the summary names the core offset and no job log was written (job not started)"
+
+    # guard dies at start: the guard exits 2 at once (a period it cannot parse), so the job's group is ended in the start window
+    local gdir=$ST/guardstart
+    rm -rf "$gdir"
+    mkdir -p "$gdir"
+    cat >"$gdir/dummy.sh" <<'DUMMY'
+#!/bin/sh
+trap 'exit 0' TERM
+sleep 41 &
+echo $! > "$CHILD"
+wait
+DUMMY
+    st_reset
+    ST_ENV=(LLM_GUARD_MS=x CHILD="$gdir/child")
+    st_job "$ST/g1-start" job-gstart 70 60 sh "$gdir/dummy.sh"
+    st_expect "guard-start-exit" 10 "$?" "the guard exits 2 at start: the job is stopped, exit 10"
+    m=$ST/g1-start/job-gstart.meta
+    grep -qx "guard_ms=x guard_exit=2 guard_lost=1" "$m" && grep -qx "exit=10" "$m" && grep -qx "thermal_stop=0" "$m" && grep -qx "hotspot_max=unreadable" "$m" && rc=ok || rc=missing
+    st_expect "guard-start-meta" ok "$rc" ".meta says guard_lost=1 and exit=10 (thermal_stop=0, hotspot_max=unreadable)"
+    grep -q "^THERMAL GUARD FAILED TO START (exit 2)" "$ST/g1-start/job-gstart.log" && rc=ok || rc=missing
+    st_expect "guard-start-log" ok "$rc" "the job log keeps the THERMAL GUARD FAILED TO START line"
+    child=$(cat "$gdir/child" 2>/dev/null || echo 0)
+    if [[ $child == 0 ]]; then rc=never-started
+    elif kill -0 "$child" 2>/dev/null; then rc=alive; kill "$child" 2>/dev/null
+    else rc=gone; fi
+    st_expect "guard-start-group" gone "$rc" "the job's child process ended too (the group got the signal)"
 
     # break 5a: the poll stops a dummy process at a fake low limit
     st_reset
@@ -965,6 +1133,15 @@ phase_selftest() {
     st_lockhold ":"
     st_job "$ST/b10-control" job-lockctl 70 20 true
     st_expect "lockgate-control" 0 "$?" "lock held 2 s by another job, nothing changed: the job runs, exit 0"
+    wait "$holder"
+    st_reset
+    : >"$ST/klog"
+    ST_ENV=(LLM_KLOG_FILE="$ST/klog")
+    st_lockhold "echo 'amdgpu $CARD_BDF: GPU reset begin!' >> '$ST/klog'"
+    st_job "$ST/b10r-reset" job-lockreset 70 20 true
+    st_expect "lockgate-reset-after-lock" 11 "$?" "a reset logged while waiting for the lock: NOT RUN, exit 11"
+    grep -q "RC2=3 STOPPED=1" "$ST/b10r-reset/out.txt" && grep -q "NOT RUN after the lock wait: *GPU RESET" "$ST/b10r-reset/summary.md" && rc=ok || rc=missing
+    st_expect "lockgate-reset-stops-run" ok "$rc" "and all further GPU work stops"
     wait "$holder"
     st_reset
     st_lockhold "echo 80000 > '$ST/hot'"

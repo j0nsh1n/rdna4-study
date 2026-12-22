@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Overclock comparison (owner decision 2026-11-17): the same short measurements on the LACT profile "Testing" (stock
-# clocks, 317 W cap), then on "Default" (the owner's overclock: 374 W cap, +150 MHz, -50 mV, memory request
+# clocks, 317 W cap), then on "Default" (the owner's overclock: 330 W cap, +150 MHz, 0 mV, memory request
 # 1409 MHz), then on "Testing" again. Short bursts only: the whole-card probes run with --short, each burst about
 # 0.1 to 0.2 s with the in-process 95 C stop of mat_card; no sustained load on the overclock profile.
 #
@@ -242,7 +242,7 @@ else
     round A-testing Testing 317
     if ! ((STOP)); then
         if hold_lock; then
-            round B-overclock Default 374
+            round B-overclock Default 330
         else
             stop_run "the shared lock was not free within 60 s (or not readable) before the switch to Default"
         fi

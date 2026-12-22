@@ -1,0 +1,134 @@
+From e248f7726d6d4bd97899a9483ea6ff682fae0246 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:45:10 -0800
+Subject: [PATCH 4/5] [AMDGPU] Also close a trailing WMMA before entry-function
+ returns and indirect branches
+
+The first version skipped every return in an entry function, but a shader
+that returns to its epilog (SI_RETURN_TO_EPILOG) continues in code this
+function cannot see. Treat any call, indirect branch or return as a boundary,
+except s_endpgm and s_code_end, which end the wave. Found by review.
+
+Verified: new test wmma-hazard-epilog.ll (amdgpu_ps on amdpal, gfx1200 and
+gfx1201) and a tail-call case; break tests: restoring the entry-function
+exclusion turns the epilog test red, dropping the s_endpgm exclusion turns
+kernel_end red; CodeGen/AMDGPU, Transforms/Sink, InstCombine, LICM lit: same
+9 failures as the unpatched baseline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lib/Target/AMDGPU/GCNHazardRecognizer.cpp | 20 +++++++++----------
+ .../AMDGPU/wmma-hazard-call-boundary.ll       | 18 +++++++++++++++--
+ .../test/CodeGen/AMDGPU/wmma-hazard-epilog.ll | 17 ++++++++++++++++
+ 3 files changed, 42 insertions(+), 13 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+index 865b79c41..b2dc04ffe 100644
+--- a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+@@ -2666,19 +2666,17 @@ bool GCNHazardRecognizer::fixWMMAHazards(MachineInstr *MI) {
+   };
+ 
+   if (!SIInstrInfo::isWMMA(*MI) && !SIInstrInfo::isSWMMAC(*MI)) {
+-    // The instructions on the other side of a call or a return are not
+-    // visible here, so a WMMA ending the callee (or the caller) must be
+-    // closed off by a VALU before control crosses the boundary.
+-    // s_endpgm also counts as a return but ends the wave: nothing follows it.
++    // The instructions on the other side of a call, a return (including a
++    // shader's return to its epilog) or an indirect branch are not visible
++    // here, so a WMMA before it must be closed off by a VALU.
++    // s_endpgm and s_code_end also count as returns but end the wave.
+     const unsigned Opc = MI->getOpcode();
+-    const bool IsEndPgm = Opc == AMDGPU::S_ENDPGM ||
++    const bool EndsWave = Opc == AMDGPU::S_ENDPGM ||
+                           Opc == AMDGPU::S_ENDPGM_SAVED ||
+-                          Opc == AMDGPU::S_ENDPGM_ORDERED_PS_DONE;
+-    const bool IsBoundary =
+-        MI->isCall() ||
+-        (MI->isReturn() && !IsEndPgm &&
+-         !AMDGPU::isEntryFunctionCC(
+-             MI->getMF()->getFunction().getCallingConv()));
++                          Opc == AMDGPU::S_ENDPGM_ORDERED_PS_DONE ||
++                          Opc == AMDGPU::S_CODE_END;
++    const bool IsBoundary = MI->isCall() || MI->isIndirectBranch() ||
++                            (MI->isReturn() && !EndsWave);
+     if (!IsBoundary)
+       return false;
+ 
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll b/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
+index 233cc798e..8b31e0fd5 100644
+--- a/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
++++ b/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
+@@ -3,8 +3,8 @@
+ 
+ ; A WMMA whose result is read as matrix A or B by the next WMMA needs a VALU in
+ ; between. Across a call or a return the other side cannot be seen, so a
+-; trailing WMMA gets a v_nop before the boundary. Kernels end in s_endpgm and
+-; need none; a function whose last VALU is not a WMMA needs none.
++; trailing WMMA gets a v_nop before the boundary (also a tail call). Kernels end
++; in s_endpgm and need none; a function whose last VALU is not a WMMA needs none.
+ 
+ ; CHECK-LABEL: ret_after_wmma:
+ ; CHECK:       v_wmma_f16_16x16x16_f16
+@@ -22,6 +22,12 @@
+ ; CHECK:       v_nop
+ ; CHECK-NEXT:  s_swappc_b64
+ 
++; CHECK-LABEL: wmma_then_tail_call:
++; CHECK:       v_wmma_f16_16x16x16_f16
++; CHECK-NOT:   {{^[[:space:]]+v_}}
++; CHECK:       v_nop
++; CHECK-NEXT:  s_setpc_b64
++
+ ; CHECK-LABEL: kernel_end:
+ ; CHECK:       v_wmma_f32_16x16x16_f16
+ ; CHECK-NOT:   v_nop
+@@ -31,6 +37,7 @@
+ declare <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half>, <8 x half>, <8 x half>, i1 immarg)
+ declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
+ declare void @ext_use(<8 x half>)
++declare fastcc void @ext_tail(<8 x half>)
+ 
+ ; callee ends with a WMMA and returns its result
+ define fastcc <8 x half> @ret_after_wmma(<8 x half> %c, <8 x half> %a, <8 x half> %b) noinline {
+@@ -52,6 +59,13 @@ define void @wmma_then_call(<8 x half> %c, <8 x half> %a, <8 x half> %b) {
+   ret void
+ }
+ 
++; WMMA result passed straight into a tail call
++define fastcc void @wmma_then_tail_call(<8 x half> %c, <8 x half> %a, <8 x half> %b) {
++  %d = call <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half> %a, <8 x half> %b, <8 x half> %c, i1 false)
++  tail call fastcc void @ext_tail(<8 x half> %d)
++  ret void
++}
++
+ ; control: kernel ending with a WMMA and a store, then s_endpgm
+ define amdgpu_kernel void @kernel_end(ptr addrspace(1) %p, <8 x half> %a, <8 x half> %b, <8 x float> %c) {
+   %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %b, <8 x float> %c)
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll b/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
+new file mode 100644
+index 000000000..dd5899c60
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
+@@ -0,0 +1,17 @@
++; RUN: llc -mtriple=amdgcn--amdpal -mcpu=gfx1200 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=amdgcn--amdpal -mcpu=gfx1201 -verify-machineinstrs < %s | FileCheck %s
++
++; A pixel shader that returns to its epilog continues in code this function
++; cannot see, so a trailing WMMA gets a v_nop before the return.
++
++; CHECK-LABEL: ps_to_epilog:
++; CHECK:       v_wmma_f32_16x16x16_f16
++; CHECK-NEXT:  v_nop
++; CHECK-NEXT:  ; return to shader part epilog
++
++declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
++
++define amdgpu_ps <8 x float> @ps_to_epilog(<8 x float> %c, <8 x half> %a, <8 x half> %b) {
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %b, <8 x float> %c)
++  ret <8 x float> %d
++}
+-- 
+2.56.1
+

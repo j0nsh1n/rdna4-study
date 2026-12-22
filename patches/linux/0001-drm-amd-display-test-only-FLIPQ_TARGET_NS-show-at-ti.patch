@@ -1,0 +1,784 @@
+From a6bd0b2de4334e20c8c39b9f55d653c12042bbc2 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:45:02 -0800
+Subject: [PATCH] drm/amd/display: test-only FLIPQ_TARGET_NS show-at-time CRTC
+ property
+
+Not for upstream. With amdgpu.flipq=1 each CRTC gets a one-shot
+FLIPQ_TARGET_NS property. A plain primary-plane flip that carries a
+target sets V_TOTAL_MIN = V_TOTAL_MAX for the frame on screen so that
+it ends, and the flip shows, at that CLOCK_MONOTONIC time. The
+frame-start interrupt's queued range write puts the normal VRR range
+back for the next frame.
+
+The write goes ahead only when no frame boundary can lie between the
+guards and the write: event_lock is held with interrupts off from the
+scanout read to the check after the write, and the interrupt's
+sequence counter, the vblank count and the hardware frame counter are
+compared before and after. A flip that DC is about to promote to a
+full update is left alone. Every commit with a target leaves one
+amdgpu_dm_flipq trace event saying what was done; it is written after
+the flip is programmed, and says so when the frame ended first.
+
+Off by default: without amdgpu.flipq=1 no property exists, and only
+counters in the frame-start interrupt path and its range-write worker
+differ.
+
+Verified: the eight amdgpu_dm objects compile with no warnings
+(LOCALVERSION= make, release 7.3.8-flipq). Not yet booted.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c | 338 +++++++++++++++++-
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h |  12 +
+ .../amd/display/amdgpu_dm/amdgpu_dm_crtc.c    |  49 ++-
+ .../drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c |  22 +-
+ .../display/amdgpu_dm/amdgpu_dm_irq_params.h  |  11 +
+ .../amd/display/amdgpu_dm/amdgpu_dm_trace.h   | 107 ++++++
+ 6 files changed, 516 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 619569ac2..36dcc4693 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -3832,6 +3832,297 @@ dm_plane_inherit_flip_time(struct dc_plane_state *dc_plane_state,
+ 		dc_plane_state->time = old_dc_plane_state->time;
+ }
+ 
++bool amdgpu_flipq;
++module_param_named(flipq, amdgpu_flipq, bool, 0444);
++MODULE_PARM_DESC(flipq, "Test only: FLIPQ_TARGET_NS CRTC property; the frame before a flip ends at the target (default off)");
++
++static uint amdgpu_flipq_margin_us = 300;
++module_param_named(flipq_margin_us, amdgpu_flipq_margin_us, uint, 0644);
++MODULE_PARM_DESC(flipq_margin_us, "Test only: skip a flipq target whose frame would end sooner than this (default 300)");
++
++static uint amdgpu_flipq_keepout_us = 35;
++module_param_named(flipq_keepout_us, amdgpu_flipq_keepout_us, uint, 0644);
++MODULE_PARM_DESC(flipq_keepout_us, "Test only: skip a flipq target once scanout is within this of the nominal front porch (default 35, 0 = no limit)");
++
++static uint amdgpu_flipq_stale_lines = 8;
++module_param_named(flipq_stale_lines, amdgpu_flipq_stale_lines, uint, 0644);
++MODULE_PARM_DESC(flipq_stale_lines, "Test only: skip a flipq target when the scanout line and the frame start time disagree by more than this (default 8)");
++
++/* Reported as result= in the amdgpu_dm_flipq trace event. */
++enum dm_flipq_result {
++	DM_FLIPQ_SET,
++	DM_FLIPQ_LATE,
++	DM_FLIPQ_NOT_VRR,
++	DM_FLIPQ_CLAMP_LOW,
++	DM_FLIPQ_CLAMP_HIGH,
++	DM_FLIPQ_DEFERRED,
++	DM_FLIPQ_RACED_BEFORE,
++	DM_FLIPQ_RACED_AFTER,
++	DM_FLIPQ_STALE,
++	DM_FLIPQ_KEEPOUT,
++	DM_FLIPQ_NOT_PLAIN_FLIP,
++	DM_FLIPQ_FLIP_REFUSED,
++	DM_FLIPQ_FLIP_UNSURE,
++	DM_FLIPQ_STALLED,
++};
++
++/*
++ * The margin leaves a timing write well under a millisecond. One that takes
++ * this long means DC waited for the firmware with interrupts off.
++ */
++#define DM_FLIPQ_STALL_NS (10 * NSEC_PER_MSEC)
++
++/* Mirrors the choice optc401_set_drr() makes; other timing generators differ. */
++static int dm_flipq_route(const struct dc *dc)
++{
++	if (dc->caps.dmub_caps.fams_ver == dc->debug.fams_version.ver &&
++	    dc->debug.fams2_config.bits.enable)
++		return 2;
++	if (dc->caps.dmub_caps.fams_ver == 1 && !dc->debug.disable_fams)
++		return 3;
++	return 1;
++}
++
++/*
++ * Sets V_TOTAL_MIN = V_TOTAL_MAX for the frame now on screen so that it ends,
++ * and the flip about to be programmed shows, at the CLOCK_MONOTONIC time
++ * userspace put in FLIPQ_TARGET_NS. Must run before the flip is programmed.
++ * The frame-start interrupt queues a write of the normal VRR range every
++ * frame, which undoes this for the frame after.
++ *
++ * That interrupt raises the vblank count first and queues the range write
++ * later, so the count alone cannot tell whether this frame's range write is
++ * already behind us. flipq_restore_seq and flipq_restore_vblank can: the
++ * caller reads the sequence, flushes vmin_vmax_wq and takes dm->dc_lock, and
++ * the write goes ahead only if no interrupt has run since and the one for the
++ * current vblank count has finished queueing.
++ *
++ * event_lock stays held with interrupts off from the scanout read to the
++ * check after the write, so neither preemption nor the frame-start interrupt
++ * can put a frame boundary between the guards and the write unseen. The
++ * firmware route waits for its command under that lock, as the stock range
++ * write on a VRR change does; DC gives up after 100 ms. A write slower than
++ * DM_FLIPQ_STALL_NS sets dm->flipq_stalled, and no later target is honoured.
++ *
++ * Fills in @r; the caller traces it once the flip is programmed.
++ */
++static void dm_flipq_program(struct amdgpu_display_manager *dm,
++			     struct drm_crtc *pcrtc,
++			     struct amdgpu_crtc *acrtc,
++			     struct dm_crtc_state *acrtc_state,
++			     u32 seq_at_flush,
++			     struct dm_flipq_report *out)
++{
++	struct dc_stream_state *stream = acrtc_state->stream;
++	const struct dc_crtc_timing *timing = &stream->timing;
++	struct dm_flipq_report r = {
++		.card = pcrtc->dev->primary->index,
++		.crtc_index = drm_crtc_index(pcrtc),
++		.target_ns = acrtc_state->flipq_target_ns,
++		.update_type = acrtc_state->update_type,
++		.otg_line = -1,
++		.fams2 = dm->dc->current_state->bw_ctx.bw.dcn.fams2_global_config.features.bits.enable,
++	};
++	struct dc_crtc_timing_adjust adjust;
++	enum mod_vrr_state vrr_state;
++	u32 v_blank_start, v_blank_end, h_position, v_position;
++	/* Writable while this runs, so each is read once. */
++	const uint margin_us = READ_ONCE(amdgpu_flipq_margin_us);
++	const uint keepout_us = READ_ONCE(amdgpu_flipq_keepout_us);
++	const uint stale_lines = READ_ONCE(amdgpu_flipq_stale_lines);
++	u32 blank_end;
++	u64 handled_vblank;
++	s64 calc_line, end_sync_ns, span_ns, margin_lines;
++	ktime_t frame_start;
++	unsigned long flags;
++	u64 call_ns, end_ns, write_ns = 0;
++	bool written;
++
++	if (timing->pix_clk_100hz)
++		r.line_ps = div_u64((u64)timing->h_total * 10000000000ULL,
++				    timing->pix_clk_100hz);
++
++	spin_lock_irqsave(&pcrtc->dev->event_lock, flags);
++	adjust = acrtc->dm_irq_params.vrr_params.adjust;
++	vrr_state = acrtc->dm_irq_params.vrr_params.state;
++	r.restore_seq_before = acrtc->dm_irq_params.flipq_restore_seq;
++	r.restore_dropped = acrtc->dm_irq_params.flipq_restore_dropped +
++			    atomic_read(&dm->flipq_restore_failed);
++	handled_vblank = acrtc->dm_irq_params.flipq_restore_vblank;
++	r.vblank_count = drm_crtc_vblank_count_and_time(pcrtc, &frame_start);
++	r.restore_seq_after = r.restore_seq_before;
++	r.frame_start_ns = ktime_to_ns(frame_start);
++	r.vmin = adjust.v_total_min;
++	r.vmax = adjust.v_total_max;
++
++	r.hw_frame_before = dc_stream_get_vblank_counter(stream);
++	r.hw_frame_after = r.hw_frame_before;
++	r.now_ns = ktime_get_ns();
++	if (dc_stream_get_scanoutpos(stream, &v_blank_start, &v_blank_end,
++				     &h_position, &v_position))
++		r.otg_line = v_position;
++	r.done_ns = r.now_ns;
++
++	/* Set under this lock; another CRTC's write may have done it by now. */
++	if (READ_ONCE(dm->flipq_stalled)) {
++		r.result = DM_FLIPQ_STALLED;
++		goto out;
++	}
++	if (vrr_state != VRR_STATE_ACTIVE_VARIABLE || !r.line_ps ||
++	    !r.vmin || r.vmax < r.vmin) {
++		r.result = DM_FLIPQ_NOT_VRR;
++		goto out;
++	}
++	/*
++	 * DC is about to promote this flip to a full update, which reprograms
++	 * timing: the same test as check_update_surfaces_for_stream().
++	 */
++	if (dm->dc->check_config.deferred_transition_state &&
++	    !dm->dc->check_config.transition_countdown_to_steady_state) {
++		r.update_type = UPDATE_TYPE_FULL;
++		r.result = DM_FLIPQ_NOT_PLAIN_FLIP;
++		goto out;
++	}
++	if (r.restore_seq_before != seq_at_flush ||
++	    r.vblank_count != handled_vblank) {
++		r.result = DM_FLIPQ_RACED_BEFORE;
++		goto out;
++	}
++
++	/* The timing generator counts lines from the start of vertical sync. */
++	blank_end = timing->v_total - timing->v_front_porch - timing->v_addressable -
++		    timing->v_border_top - timing->v_border_bottom;
++	if (keepout_us)
++		r.keepout_line = (int)(timing->v_total - timing->v_front_porch) -
++			(int)div64_u64((u64)keepout_us * 1000000ULL +
++				       r.line_ps - 1, r.line_ps);
++
++	calc_line = (s64)blank_end +
++		    div64_s64(((s64)r.now_ns - r.frame_start_ns) * 1000, (s64)r.line_ps);
++	/*
++	 * Also the only guard that sees a frame boundary which came just
++	 * before the hardware counter was read and whose interrupt is still
++	 * waiting for event_lock, so it has no off switch.
++	 */
++	if (r.otg_line < 0 || abs(calc_line - r.otg_line) > (s64)stale_lines) {
++		r.result = DM_FLIPQ_STALE;
++		goto out;
++	}
++	if (keepout_us && r.otg_line >= r.keepout_line) {
++		r.result = DM_FLIPQ_KEEPOUT;
++		goto out;
++	}
++
++	/* A target past S64_MAX is far ahead, not behind. */
++	span_ns = r.target_ns > S64_MAX ? NSEC_PER_SEC :
++		  (s64)r.target_ns - r.frame_start_ns;
++	if (span_ns <= 0) {
++		r.result = DM_FLIPQ_LATE;
++		goto out;
++	}
++	span_ns = min_t(s64, span_ns, NSEC_PER_SEC);
++	r.lines = div64_u64((u64)span_ns * 1000 + r.line_ps / 2, r.line_ps);
++
++	r.result = DM_FLIPQ_SET;
++	if (r.lines < r.vmin) {
++		r.lines = r.vmin;
++		r.result = DM_FLIPQ_CLAMP_LOW;
++	} else if (r.lines > r.vmax) {
++		r.lines = r.vmax;
++		r.result = DM_FLIPQ_CLAMP_HIGH;
++	}
++
++	/*
++	 * The frame length can only change before the next vertical sync
++	 * starts, and that is blank_end lines before the next picture start.
++	 * The same test runs on the line just read, so a frame start time
++	 * that has drifted cannot put the new length behind the scanout.
++	 */
++	end_sync_ns = r.frame_start_ns +
++		      div64_s64(((s64)r.lines - (s64)blank_end) * (s64)r.line_ps, 1000);
++	margin_lines = div64_u64((u64)margin_us * 1000000ULL + r.line_ps - 1, r.line_ps);
++	if (end_sync_ns < (s64)r.now_ns + (s64)margin_us * NSEC_PER_USEC ||
++	    (s64)r.lines < (s64)r.otg_line + margin_lines) {
++		r.result = DM_FLIPQ_LATE;
++		goto out;
++	}
++
++	adjust.v_total_min = r.lines;
++	adjust.v_total_max = r.lines;
++	call_ns = ktime_get_ns();
++	written = dc_stream_adjust_vmin_vmax(dm->dc, stream, &adjust);
++	end_ns = ktime_get_ns();
++	write_ns = end_ns - call_ns;
++	/* A slow call that DC refused in the end held the lock just as long. */
++	if (write_ns > DM_FLIPQ_STALL_NS)
++		WRITE_ONCE(dm->flipq_stalled, true);
++	if (!written) {
++		r.result = DM_FLIPQ_DEFERRED;
++		goto out;
++	}
++	r.done_ns = end_ns;
++	r.attempted = true;
++	r.route = dm_flipq_route(dm->dc);
++	r.hw_frame_after = dc_stream_get_vblank_counter(stream);
++	r.restore_seq_after = acrtc->dm_irq_params.flipq_restore_seq;
++	/* A clamp shows as lines equal to vmin or vmax when this replaces it. */
++	if (r.restore_seq_after != r.restore_seq_before ||
++	    drm_crtc_vblank_count(pcrtc) != r.vblank_count ||
++	    r.hw_frame_after != r.hw_frame_before)
++		r.result = DM_FLIPQ_RACED_AFTER;
++out:
++	spin_unlock_irqrestore(&pcrtc->dev->event_lock, flags);
++	if (write_ns > DM_FLIPQ_STALL_NS)
++		drm_err(pcrtc->dev,
++			"flipq: a timing write took %llu us, flipq is off until the next boot\n",
++			div_u64(write_ns, NSEC_PER_USEC));
++	*out = r;
++}
++
++/*
++ * The write is half of a request: the flip has to be programmed before the
++ * frame ends as well. A frame counter that has moved on by now does not say
++ * on which side of the frame end the flip was programmed, and a flip
++ * programmed after its latch point but before the frame end shows no change
++ * at all, so the time the flip completed stays the judge.
++ *
++ * DC decides for itself whether an update is a full one, by more rules than
++ * can be tested ahead of it; a new DC state afterwards means it was.
++ */
++static void dm_flipq_trace(struct dc_stream_state *stream,
++			   struct dm_flipq_report *r, bool programmed,
++			   bool full_update)
++{
++	if (full_update)
++		r->update_type = UPDATE_TYPE_FULL;
++	if (r->attempted && r->result != DM_FLIPQ_RACED_AFTER) {
++		if (!programmed)
++			r->result = DM_FLIPQ_FLIP_REFUSED;
++		else if (dc_stream_get_vblank_counter(stream) != r->hw_frame_after)
++			r->result = DM_FLIPQ_FLIP_UNSURE;
++	}
++	trace_amdgpu_dm_flipq(r);
++}
++
++/* For a target the commit could not honour. */
++static void dm_flipq_report_skipped(struct drm_crtc *pcrtc,
++				    struct dm_crtc_state *acrtc_state)
++{
++	struct amdgpu_device *adev = drm_to_adev(pcrtc->dev);
++	struct dm_flipq_report r = {
++		.card = pcrtc->dev->primary->index,
++		.crtc_index = drm_crtc_index(pcrtc),
++		.target_ns = acrtc_state->flipq_target_ns,
++		.update_type = acrtc_state->update_type,
++		.result = READ_ONCE(adev->dm.flipq_stalled) ?
++			  DM_FLIPQ_STALLED : DM_FLIPQ_NOT_PLAIN_FLIP,
++	};
++
++	r.now_ns = ktime_get_ns();
++	r.done_ns = r.now_ns;
++	trace_amdgpu_dm_flipq(&r);
++}
++
+ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 				    struct drm_device *dev,
+ 				    struct amdgpu_display_manager *dm,
+@@ -3858,6 +4149,12 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 	bool flip_latched_during_prog = false;
+ 	bool dirty_rects_changed = false;
+ 	bool updated_planes_and_streams = false;
++	bool flipq_primary_fb_changed = false;
++	bool flipq = false;
++	bool flipq_programmed;
++	const struct dc_state *flipq_dc_state = NULL;
++	u32 flipq_seq = 0;
++	struct dm_flipq_report flipq_report;
+ 	struct {
+ 		struct dc_surface_update surface_updates[MAX_SURFACES];
+ 		struct dc_plane_info plane_infos[MAX_SURFACES];
+@@ -3959,6 +4256,9 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 		plane_needs_flip = old_plane_state->fb && new_plane_state->fb;
+ 
+ 		pflip_present = pflip_present || plane_needs_flip;
++		if (plane->type == DRM_PLANE_TYPE_PRIMARY && plane_needs_flip &&
++		    old_plane_state->fb != new_plane_state->fb)
++			flipq_primary_fb_changed = true;
+ 
+ 		if (!plane_needs_flip) {
+ 			planes_count += 1;
+@@ -4172,7 +4472,34 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 				&acrtc_attach->dm_irq_params.vrr_params.adjust);
+ 			spin_unlock_irqrestore(&pcrtc->dev->event_lock, flags);
+ 		}
++		if (amdgpu_flipq && acrtc_state->flipq_target_ns) {
++			/*
++			 * Only a plain flip of the primary plane: a larger
++			 * update reprograms timing while the stream would
++			 * still hold the one-frame length.
++			 */
++			flipq = pflip_present && !immediate_flip &&
++				flipq_primary_fb_changed &&
++				acrtc_state->update_type == UPDATE_TYPE_FAST &&
++				!drm_atomic_crtc_needs_modeset(new_pcrtc_state);
++			/*
++			 * Once stalled there is no write to line up with the
++			 * restore work; dm_flipq_program() decides under
++			 * dc_lock and still leaves the trace event.
++			 */
++			if (flipq && !READ_ONCE(dm->flipq_stalled)) {
++				spin_lock_irqsave(&pcrtc->dev->event_lock, flags);
++				flipq_seq = acrtc_attach->dm_irq_params.flipq_restore_seq;
++				spin_unlock_irqrestore(&pcrtc->dev->event_lock, flags);
++				flush_workqueue(dm->vmin_vmax_wq);
++			}
++		}
+ 		mutex_lock(&dm->dc_lock);
++		if (flipq) {
++			flipq_dc_state = dm->dc->current_state;
++			dm_flipq_program(dm, pcrtc, acrtc_attach, acrtc_state,
++					 flipq_seq, &flipq_report);
++		}
+ 		/*
+ 		 * Tearing (immediate) flips cannot work with panel self-refresh
+ 		 * features. The event is cleared by
+@@ -4185,13 +4512,17 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 			amdgpu_dm_replay_set_event(dm, acrtc_state->stream, true,
+ 				replay_event_immediate_flip, true);
+ 		}
+-		update_planes_and_stream_adapter(dm->dc,
++		flipq_programmed = update_planes_and_stream_adapter(dm->dc,
+ 					 acrtc_state->update_type,
+ 					 planes_count,
+ 					 acrtc_state->stream,
+ 					 &bundle->stream_update,
+ 					 bundle->surface_updates);
+ 		updated_planes_and_streams = true;
++		if (flipq)
++			dm_flipq_trace(acrtc_state->stream, &flipq_report,
++				       flipq_programmed,
++				       dm->dc->current_state != flipq_dc_state);
+ 
+ 		/**
+ 		 * Enable or disable the interrupts on the backend.
+@@ -4334,6 +4665,9 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 	}
+ 
+ cleanup:
++	/* Every commit that carries a target leaves one trace event. */
++	if (amdgpu_flipq && acrtc_state->flipq_target_ns && !flipq)
++		dm_flipq_report_skipped(pcrtc, acrtc_state);
+ 	kfree(bundle);
+ }
+ 
+@@ -5435,6 +5769,8 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 
+ 		if (dm_new_crtc_state->stream)
+ 			amdgpu_dm_commit_planes(state, dev, dm, crtc, wait_for_vblank);
++		else if (amdgpu_flipq && dm_new_crtc_state->flipq_target_ns)
++			dm_flipq_report_skipped(crtc, dm_new_crtc_state);
+ 	}
+ 
+ 	/* Enable writeback */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 5cadceae5..f82bb025b 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -580,6 +580,13 @@ struct amdgpu_display_manager {
+ 	struct workqueue_struct *irq_wq;
+ 	struct workqueue_struct *vmin_vmax_wq;
+ 
++	/* Test-only "show at time" target for a flip, see dm_flipq_program(). */
++	struct drm_property *flipq_target_property;
++	/* Queued VRR range writes that DC did not carry out. */
++	atomic_t flipq_restore_failed;
++	/* A flipq timing write took too long once; targets are skipped from then on. */
++	bool flipq_stalled;
++
+ 	struct backlight_device *backlight_dev[AMDGPU_DM_MAX_NUM_EDP];
+ 
+ 	const struct dc_link *backlight_link[AMDGPU_DM_MAX_NUM_EDP];
+@@ -1045,6 +1052,9 @@ struct dm_crtc_state {
+ 
+ 	bool freesync_vrr_info_changed;
+ 
++	/* One-shot: never copied by duplicate_state, so each commit sets its own. */
++	u64 flipq_target_ns;
++
+ 	bool mode_changed_independent_from_dsc;
+ 	bool dsc_force_changed;
+ 	bool vrr_supported;
+@@ -1210,4 +1220,6 @@ bool is_content_protection_different(struct drm_crtc_state *new_crtc_state,
+ 				     struct hdcp_workqueue *hdcp_w);
+ #endif
+ 
++extern bool amdgpu_flipq;
++
+ #endif /* __AMDGPU_DM_H__ */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_crtc.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_crtc.c
+index f3b0ee394..09fdd19cd 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_crtc.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_crtc.c
+@@ -521,6 +521,8 @@ dm_crtc_additional_color_mgmt(struct drm_crtc *crtc)
+ 					   AMDGPU_TRANSFER_FUNCTION_DEFAULT);
+ }
+ 
++#endif
++
+ static int
+ amdgpu_dm_atomic_crtc_set_property(struct drm_crtc *crtc,
+ 				   struct drm_crtc_state *state,
+@@ -530,20 +532,24 @@ amdgpu_dm_atomic_crtc_set_property(struct drm_crtc *crtc,
+ 	struct amdgpu_device *adev = drm_to_adev(crtc->dev);
+ 	struct dm_crtc_state *acrtc_state = to_dm_crtc_state(state);
+ 
++	if (property == adev->dm.flipq_target_property) {
++		acrtc_state->flipq_target_ns = val;
++		return 0;
++	}
++#ifdef CONFIG_AMD_PRIVATE_COLOR
+ 	if (property == adev->mode_info.regamma_tf_property) {
+ 		if (acrtc_state->regamma_tf != val) {
+ 			acrtc_state->regamma_tf = val;
+ 			acrtc_state->base.color_mgmt_changed |= 1;
+ 		}
+-	} else {
+-		drm_dbg_atomic(crtc->dev,
+-			       "[CRTC:%d:%s] unknown property [PROP:%d:%s]]\n",
+-			       crtc->base.id, crtc->name,
+-			       property->base.id, property->name);
+-		return -EINVAL;
++		return 0;
+ 	}
+-
+-	return 0;
++#endif
++	drm_dbg_atomic(crtc->dev,
++		       "[CRTC:%d:%s] unknown property [PROP:%d:%s]]\n",
++		       crtc->base.id, crtc->name,
++		       property->base.id, property->name);
++	return -EINVAL;
+ }
+ 
+ static int
+@@ -555,14 +561,18 @@ amdgpu_dm_atomic_crtc_get_property(struct drm_crtc *crtc,
+ 	struct amdgpu_device *adev = drm_to_adev(crtc->dev);
+ 	struct dm_crtc_state *acrtc_state = to_dm_crtc_state(state);
+ 
+-	if (property == adev->mode_info.regamma_tf_property)
++	if (property == adev->dm.flipq_target_property) {
++		*val = acrtc_state->flipq_target_ns;
++		return 0;
++	}
++#ifdef CONFIG_AMD_PRIVATE_COLOR
++	if (property == adev->mode_info.regamma_tf_property) {
+ 		*val = acrtc_state->regamma_tf;
+-	else
+-		return -EINVAL;
+-
+-	return 0;
+-}
++		return 0;
++	}
+ #endif
++	return -EINVAL;
++}
+ 
+ /* Implemented only the options currently available for the driver */
+ static const struct drm_crtc_funcs amdgpu_dm_crtc_funcs = {
+@@ -582,10 +592,8 @@ static const struct drm_crtc_funcs amdgpu_dm_crtc_funcs = {
+ #if defined(CONFIG_DEBUG_FS)
+ 	.late_register = amdgpu_dm_crtc_late_register,
+ #endif
+-#ifdef CONFIG_AMD_PRIVATE_COLOR
+ 	.atomic_set_property = amdgpu_dm_atomic_crtc_set_property,
+ 	.atomic_get_property = amdgpu_dm_atomic_crtc_get_property,
+-#endif
+ };
+ 
+ static void amdgpu_dm_crtc_helper_disable(struct drm_crtc *crtc)
+@@ -799,6 +807,15 @@ int amdgpu_dm_crtc_init(struct amdgpu_display_manager *dm,
+ 
+ 	drm_mode_crtc_set_gamma_size(&acrtc->base, MAX_COLOR_LEGACY_LUT_ENTRIES);
+ 
++	if (amdgpu_flipq) {
++		if (!dm->flipq_target_property)
++			dm->flipq_target_property = drm_property_create_range(
++				dm->ddev, 0, "FLIPQ_TARGET_NS", 0, U64_MAX);
++		if (dm->flipq_target_property)
++			drm_object_attach_property(&acrtc->base.base,
++						   dm->flipq_target_property, 0);
++	}
++
+ #ifdef CONFIG_AMD_PRIVATE_COLOR
+ 	dm_crtc_additional_color_mgmt(&acrtc->base);
+ #endif
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+index 74a873516..bcc7b410d 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+@@ -1918,7 +1918,8 @@ STATIC_IFN_KUNIT void dm_handle_vmin_vmax_update(struct work_struct *offload_wor
+ 	struct dc_crtc_timing_adjust *adjust = work->adjust;
+ 
+ 	mutex_lock(&adev->dm.dc_lock);
+-	dc_stream_adjust_vmin_vmax(adev->dm.dc, stream, adjust);
++	if (!dc_stream_adjust_vmin_vmax(adev->dm.dc, stream, adjust))
++		atomic_inc(&adev->dm.flipq_restore_failed);
+ 	mutex_unlock(&adev->dm.dc_lock);
+ 
+ 	dc_stream_release(stream);
+@@ -1927,7 +1928,7 @@ STATIC_IFN_KUNIT void dm_handle_vmin_vmax_update(struct work_struct *offload_wor
+ }
+ EXPORT_IF_KUNIT(dm_handle_vmin_vmax_update);
+ 
+-static void schedule_dc_vmin_vmax(struct amdgpu_device *adev,
++static bool schedule_dc_vmin_vmax(struct amdgpu_device *adev,
+ 	struct dc_stream_state *stream,
+ 	struct dc_crtc_timing_adjust *adjust)
+ {
+@@ -1935,7 +1936,7 @@ static void schedule_dc_vmin_vmax(struct amdgpu_device *adev,
+ 								GFP_NOWAIT);
+ 	if (!offload_work) {
+ 		drm_dbg_driver(adev_to_drm(adev), "Failed to allocate vupdate_offload_work\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	struct dc_crtc_timing_adjust *adjust_copy = kzalloc_obj(*adjust_copy,
+@@ -1943,7 +1944,7 @@ static void schedule_dc_vmin_vmax(struct amdgpu_device *adev,
+ 	if (!adjust_copy) {
+ 		drm_dbg_driver(adev_to_drm(adev), "Failed to allocate adjust_copy\n");
+ 		kfree(offload_work);
+-		return;
++		return false;
+ 	}
+ 
+ 	dc_stream_retain(stream);
+@@ -1955,6 +1956,7 @@ static void schedule_dc_vmin_vmax(struct amdgpu_device *adev,
+ 	offload_work->adjust = adjust_copy;
+ 
+ 	queue_work(adev->dm.vmin_vmax_wq, &offload_work->work);
++	return true;
+ }
+ 
+ /**
+@@ -2042,11 +2044,19 @@ static void dm_crtc_high_irq_handler(struct amdgpu_device *adev,
+ 
+ 		/* update vmin_vmax only if freesync is enabled, or only if PSR and REPLAY are disabled */
+ 		if (fs_active_var_en || (!fs_active_var_en && !replay_en && !psr_en)) {
+-			schedule_dc_vmin_vmax(adev, acrtc->dm_irq_params.stream,
+-					&acrtc->dm_irq_params.vrr_params.adjust);
++			if (!schedule_dc_vmin_vmax(adev, acrtc->dm_irq_params.stream,
++					&acrtc->dm_irq_params.vrr_params.adjust))
++				acrtc->dm_irq_params.flipq_restore_dropped++;
+ 		}
+ 	}
+ 
++	if (amdgpu_flipq) {
++		/* See dm_flipq_program(): this frame's range write is now decided. */
++		acrtc->dm_irq_params.flipq_restore_vblank =
++			drm_crtc_vblank_count(&acrtc->base);
++		acrtc->dm_irq_params.flipq_restore_seq++;
++	}
++
+ 	/*
+ 	 * Deliver pageflip completion events (DCN only).
+ 	 *
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h
+index f0c1b0c1f..a6fdf14a2 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h
+@@ -37,6 +37,17 @@ struct dm_irq_params {
+ 	bool allow_sr_entry;
+ 	struct mod_freesync_config freesync_config;
+ 
++	/*
++	 * Test-only flipq bookkeeping, written by the frame-start interrupt
++	 * under event_lock: how many times it has decided on the VRR range
++	 * write for a frame, the vblank count it did so for, and how many of
++	 * those writes were dropped for lack of memory. Writes that were queued
++	 * and then failed are counted in dm->flipq_restore_failed.
++	 */
++	u32 flipq_restore_seq;
++	u64 flipq_restore_vblank;
++	u32 flipq_restore_dropped;
++
+ #ifdef CONFIG_DEBUG_FS
+ 	enum amdgpu_dm_pipe_crc_source crc_src;
+ 	int crc_poly_mode; /* enum crc_poly_mode from timing_generator.h */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_trace.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_trace.h
+index 7d4663185..d344ec685 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_trace.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_trace.h
+@@ -808,6 +808,113 @@ TRACE_EVENT(amdgpu_dm_ism_event,
+ );
+ 
+ 
++#ifndef _AMDGPU_DM_FLIPQ_REPORT_
++#define _AMDGPU_DM_FLIPQ_REPORT_
++/*
++ * One flipq request, as traced. A tracepoint takes at most 12 arguments when
++ * BPF events are built in, so the fields travel in a struct.
++ *
++ * result: 0 set, 1 too late, 2 not VRR, 3 clamped to vmin, 4 clamped to vmax,
++ * 5 deferred by DC, 6 frame boundary before the write, 7 frame boundary during
++ * the write, 8 scanout line and frame start time disagree, 9 past the keep-out
++ * line, 10 not a plain flip, 11 written, but DC refused the flip, 12 written,
++ * but the frame counter had moved on once the flip was programmed, 13 flipq is
++ * off after a slow write. update_type is 2 whenever DC made the commit a full
++ * update. route: 0 none, 1 register write, 2 FAMS2 firmware command, 3 FAMS v1
++ * firmware.
++ */
++struct dm_flipq_report {
++	int card;
++	int crtc_index;
++	u64 target_ns;
++	s64 frame_start_ns;
++	u64 now_ns;
++	u64 done_ns;
++	u64 line_ps;
++	u32 lines;
++	u32 vmin;
++	u32 vmax;
++	int result;
++	bool attempted;
++	int route;
++	bool fams2;
++	int otg_line;
++	u32 hw_frame_before;
++	u32 hw_frame_after;
++	u64 vblank_count;
++	u32 restore_seq_before;
++	u32 restore_seq_after;
++	u32 restore_dropped;
++	int update_type;
++	int keepout_line;
++};
++#endif
++
++TRACE_EVENT(amdgpu_dm_flipq,
++	TP_PROTO(const struct dm_flipq_report *r),
++	TP_ARGS(r),
++	TP_STRUCT__entry(
++		__field(int, card)
++		__field(int, crtc_index)
++		__field(u64, target_ns)
++		__field(s64, frame_start_ns)
++		__field(u64, now_ns)
++		__field(u64, done_ns)
++		__field(u64, line_ps)
++		__field(u32, lines)
++		__field(u32, vmin)
++		__field(u32, vmax)
++		__field(int, result)
++		__field(int, attempted)
++		__field(int, route)
++		__field(int, fams2)
++		__field(int, otg_line)
++		__field(u32, hw_frame_before)
++		__field(u32, hw_frame_after)
++		__field(u64, vblank_count)
++		__field(u32, restore_seq_before)
++		__field(u32, restore_seq_after)
++		__field(u32, restore_dropped)
++		__field(int, update_type)
++		__field(int, keepout_line)
++		),
++	TP_fast_assign(
++		__entry->card = r->card;
++		__entry->crtc_index = r->crtc_index;
++		__entry->target_ns = r->target_ns;
++		__entry->frame_start_ns = r->frame_start_ns;
++		__entry->now_ns = r->now_ns;
++		__entry->done_ns = r->done_ns;
++		__entry->line_ps = r->line_ps;
++		__entry->lines = r->lines;
++		__entry->vmin = r->vmin;
++		__entry->vmax = r->vmax;
++		__entry->result = r->result;
++		__entry->attempted = r->attempted;
++		__entry->route = r->route;
++		__entry->fams2 = r->fams2;
++		__entry->otg_line = r->otg_line;
++		__entry->hw_frame_before = r->hw_frame_before;
++		__entry->hw_frame_after = r->hw_frame_after;
++		__entry->vblank_count = r->vblank_count;
++		__entry->restore_seq_before = r->restore_seq_before;
++		__entry->restore_seq_after = r->restore_seq_after;
++		__entry->restore_dropped = r->restore_dropped;
++		__entry->update_type = r->update_type;
++		__entry->keepout_line = r->keepout_line;
++	),
++	TP_printk("card=%d crtc_index=%d target_ns=%llu frame_start_ns=%lld now_ns=%llu done_ns=%llu line_ps=%llu lines=%u vmin=%u vmax=%u result=%d attempted=%d route=%d fams2=%d otg_line=%d hw_frame_before=%u hw_frame_after=%u vblank_count=%llu restore_seq_before=%u restore_seq_after=%u restore_dropped=%u update_type=%d keepout_line=%d",
++		  __entry->card, __entry->crtc_index, __entry->target_ns,
++		  __entry->frame_start_ns, __entry->now_ns, __entry->done_ns,
++		  __entry->line_ps, __entry->lines, __entry->vmin, __entry->vmax,
++		  __entry->result, __entry->attempted, __entry->route,
++		  __entry->fams2, __entry->otg_line, __entry->hw_frame_before,
++		  __entry->hw_frame_after, __entry->vblank_count,
++		  __entry->restore_seq_before, __entry->restore_seq_after,
++		  __entry->restore_dropped, __entry->update_type,
++		  __entry->keepout_line)
++);
++
+ #endif /* _AMDGPU_DM_TRACE_H_ */
+ 
+ #undef TRACE_INCLUDE_PATH
+-- 
+2.56.1
+

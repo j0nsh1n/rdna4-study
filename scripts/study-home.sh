@@ -412,7 +412,7 @@ restore() {
         sum "  now:   $now"
         sum "  start: $BASE_SETTINGS"
         sum "  1. In LACT, choose the profile Testing FIRST. LACT remembers the chosen profile and applies it again at boot,"
-        sum "     so a reboot while another profile is chosen brings that profile back (Default: +150 MHz, -50 mV, 374 W)."
+        sum "     so a reboot while another profile is chosen brings that profile back (Default: +150 MHz, 0 mV, 330 W)."
         sum "  2. Check by hand: power limit 317 W, performance level Automatic, power profile mode BOOTUP_DEFAULT, no clock"
         sum "     or voltage offset, memory clock 1259 MHz (no maximum set), fan: your usual curve with Zero RPM on."
         sum "  3. Only then, if the driver still shows a difference, reboot. Afterwards run: scripts/study-home.sh check"
@@ -1158,7 +1158,7 @@ oc-traces)
     hold_lock || { stop_run "the shared lock was not free within 60 s before the switch to Default"; exit 1; }
     RESTORED=0
     # shellcheck disable=SC2329  # called by name (set_profile)
-    check_default() { [[ $(cap_w) == 374 && $(od_value OD_SCLK_OFFSET) == 150 && $(od_value OD_VDDGFX_OFFSET) == -50 ]]; }
+    check_default() { [[ $(cap_w) == 330 && $(od_value OD_SCLK_OFFSET) == 150 && $(od_value OD_VDDGFX_OFFSET) == 0 ]]; }
     if switch_to Default check_default cap_W sclk_offset vddgfx_offset mclk_request; then
         sum "- oc-traces ($(date -u +%FT%TZ)): $(settings)"
         for load in light stream f16 fp8; do

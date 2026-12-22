@@ -1,0 +1,163 @@
+From 628e8230efd9f39a5e5bf8bba926c0eac3428e88 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:14:01 -0800
+Subject: [PATCH 1/5] [AMDGPU] Close a trailing WMMA before a call or a
+ non-entry return
+
+fixWMMAHazards only looks back inside one function, so a WMMA at the end of
+a callee (or right before a call) was followed by the other side's dependent
+WMMA with no VALU between them. At a call, or a return from a non-entry
+function, insert a v_nop when the nearest earlier VALU is a WMMA/SWMMAC.
+s_endpgm ends the wave and is not a boundary.
+
+Verified: new lit test wmma-hazard-call-boundary.ll (gfx1200, gfx1201;
+controls: VALU before return, kernel s_endpgm) fails without the change and
+passes with it; CodeGen/AMDGPU, Transforms/Sink, Transforms/InstCombine lit:
+same 9 failures as the unpatched baseline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lib/Target/AMDGPU/GCNHazardRecognizer.cpp | 45 +++++++++++---
+ .../AMDGPU/wmma-hazard-call-boundary.ll       | 60 +++++++++++++++++++
+ 2 files changed, 96 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+index e316d2f2b..865b79c41 100644
+--- a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+@@ -2658,12 +2658,43 @@ bool GCNHazardRecognizer::fixVALUTransCoexecutionHazards(MachineInstr *MI) {
+ }
+ 
+ bool GCNHazardRecognizer::fixWMMAHazards(MachineInstr *MI) {
+-  if (!SIInstrInfo::isWMMA(*MI) && !SIInstrInfo::isSWMMAC(*MI))
+-    return false;
+-
+   const SIInstrInfo *TII = ST.getInstrInfo();
+   const SIRegisterInfo *TRI = ST.getRegisterInfo();
+ 
++  auto IsExpiredFn = [](const MachineInstr &I, int) {
++    return SIInstrInfo::isVALU(I, /*AllowLDSDMA=*/true);
++  };
++
++  if (!SIInstrInfo::isWMMA(*MI) && !SIInstrInfo::isSWMMAC(*MI)) {
++    // The instructions on the other side of a call or a return are not
++    // visible here, so a WMMA ending the callee (or the caller) must be
++    // closed off by a VALU before control crosses the boundary.
++    // s_endpgm also counts as a return but ends the wave: nothing follows it.
++    const unsigned Opc = MI->getOpcode();
++    const bool IsEndPgm = Opc == AMDGPU::S_ENDPGM ||
++                          Opc == AMDGPU::S_ENDPGM_SAVED ||
++                          Opc == AMDGPU::S_ENDPGM_ORDERED_PS_DONE;
++    const bool IsBoundary =
++        MI->isCall() ||
++        (MI->isReturn() && !IsEndPgm &&
++         !AMDGPU::isEntryFunctionCC(
++             MI->getMF()->getFunction().getCallingConv()));
++    if (!IsBoundary)
++      return false;
++
++    auto IsBoundaryHazardFn = [](const MachineInstr &I) {
++      return SIInstrInfo::isWMMA(I) || SIInstrInfo::isSWMMAC(I);
++    };
++
++    if (::getWaitStatesSince(IsBoundaryHazardFn, MI, IsExpiredFn) ==
++        std::numeric_limits<int>::max())
++      return false;
++
++    BuildMI(*MI->getParent(), MI, MI->getDebugLoc(),
++            TII->get(AMDGPU::V_NOP_e32));
++    return true;
++  }
++
+   auto IsHazardFn = [MI, TII, TRI, this](const MachineInstr &I) {
+     if (!SIInstrInfo::isWMMA(I) && !SIInstrInfo::isSWMMAC(I))
+       return false;
+@@ -2698,16 +2729,12 @@ bool GCNHazardRecognizer::fixWMMAHazards(MachineInstr *MI) {
+     return false;
+   };
+ 
+-  auto IsExpiredFn = [](const MachineInstr &I, int) {
+-    return SIInstrInfo::isVALU(I, /*AllowLDSDMA=*/true);
+-  };
+-
+   if (::getWaitStatesSince(IsHazardFn, MI, IsExpiredFn) ==
+       std::numeric_limits<int>::max())
+     return false;
+ 
+-  BuildMI(*MI->getParent(), MI, MI->getDebugLoc(), TII->get(AMDGPU::V_NOP_e32));
+-
++  BuildMI(*MI->getParent(), MI, MI->getDebugLoc(),
++          TII->get(AMDGPU::V_NOP_e32));
+   return true;
+ }
+ 
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll b/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
+new file mode 100644
+index 000000000..233cc798e
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/wmma-hazard-call-boundary.ll
+@@ -0,0 +1,60 @@
++; RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1200 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1201 -verify-machineinstrs < %s | FileCheck %s
++
++; A WMMA whose result is read as matrix A or B by the next WMMA needs a VALU in
++; between. Across a call or a return the other side cannot be seen, so a
++; trailing WMMA gets a v_nop before the boundary. Kernels end in s_endpgm and
++; need none; a function whose last VALU is not a WMMA needs none.
++
++; CHECK-LABEL: ret_after_wmma:
++; CHECK:       v_wmma_f16_16x16x16_f16
++; CHECK-NEXT:  v_nop
++; CHECK-NEXT:  s_setpc_b64
++
++; CHECK-LABEL: ret_after_valu:
++; CHECK:       v_wmma_f16_16x16x16_f16
++; CHECK-NOT:   v_nop
++; CHECK:       s_setpc_b64
++
++; CHECK-LABEL: wmma_then_call:
++; CHECK:       v_wmma_f16_16x16x16_f16
++; CHECK-NOT:   {{^[[:space:]]+v_}}
++; CHECK:       v_nop
++; CHECK-NEXT:  s_swappc_b64
++
++; CHECK-LABEL: kernel_end:
++; CHECK:       v_wmma_f32_16x16x16_f16
++; CHECK-NOT:   v_nop
++; CHECK:       s_endpgm
++
++
++declare <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half>, <8 x half>, <8 x half>, i1 immarg)
++declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
++declare void @ext_use(<8 x half>)
++
++; callee ends with a WMMA and returns its result
++define fastcc <8 x half> @ret_after_wmma(<8 x half> %c, <8 x half> %a, <8 x half> %b) noinline {
++  %d = call <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half> %a, <8 x half> %b, <8 x half> %c, i1 false)
++  ret <8 x half> %d
++}
++
++; control: a VALU (fadd) follows the WMMA before the return
++define fastcc <8 x half> @ret_after_valu(<8 x half> %c, <8 x half> %a, <8 x half> %b) noinline {
++  %d = call <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half> %a, <8 x half> %b, <8 x half> %c, i1 false)
++  %e = fadd <8 x half> %d, %a
++  ret <8 x half> %e
++}
++
++; WMMA result passed straight into a call
++define void @wmma_then_call(<8 x half> %c, <8 x half> %a, <8 x half> %b) {
++  %d = call <8 x half> @llvm.amdgcn.wmma.f16.16x16x16.f16.v8f16.v8f16(<8 x half> %a, <8 x half> %b, <8 x half> %c, i1 false)
++  call void @ext_use(<8 x half> %d)
++  ret void
++}
++
++; control: kernel ending with a WMMA and a store, then s_endpgm
++define amdgpu_kernel void @kernel_end(ptr addrspace(1) %p, <8 x half> %a, <8 x half> %b, <8 x float> %c) {
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %b, <8 x float> %c)
++  store <8 x float> %d, ptr addrspace(1) %p
++  ret void
++}
+-- 
+2.56.1
+

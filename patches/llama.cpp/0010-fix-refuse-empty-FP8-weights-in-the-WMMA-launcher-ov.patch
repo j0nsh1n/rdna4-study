@@ -1,0 +1,43 @@
+From 5deec9ebb26a41100bd4fc990455cc58a6fc6662 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:03:08 -0800
+Subject: [PATCH 10/10] fix: refuse empty FP8 weights in the WMMA launcher,
+ overflow-free offset bound
+
+P4's asm barriers keep the first load(0) ahead of the K > 0 test, so an
+empty weight tensor (ne[0] == 0 passes the BK check) would issue
+out-of-bounds loads. Refuse ne[0] <= 0 or ne[1] <= 0, and write the
+32-bit offset bound as a division so the product cannot overflow.
+
+Verified: kernel ISA identical to bdd4fe521's build (1477 instructions);
+test-fp8-known-answer exit 0; test-backend-ops MUL_MAT f8_e4m3 route b3
+95/95. The empty-tensor case itself was not run (no test reaches it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fp8.cu | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fp8.cu b/ggml/src/ggml-cuda/fp8.cu
+index f0597d4d7..10982d443 100644
+--- a/ggml/src/ggml-cuda/fp8.cu
++++ b/ggml/src/ggml-cuda/fp8.cu
+@@ -633,13 +633,14 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+             !weight_scale || weight_scale->type != GGML_TYPE_F32 || ggml_nelements(weight_scale) != 1 ||
+             !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+             src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
++            src0->ne[0] <= 0 || src0->ne[1] <= 0 ||
+             src0->ne[0] % BK != 0 || src0->ne[1] % BM != 0 || src1->ne[1] <= 8 ||
+             !ggml_cuda_is_aligned(src0, 16) || !ggml_cuda_is_aligned(src1, 16)) {
+         return false;
+     }
+     // the RDNA 4 kernel's per-lane load offsets are 32-bit: BN activation rows of K floats (weights: BM rows of K bytes)
+     static_assert(BM <= BN*int(sizeof(float)), "weight offsets must not outgrow activation offsets");
+-    if (rdna4 && int64_t(BN)*src0->ne[0]*int64_t(sizeof(float)) >= (int64_t(1) << 32)) {
++    if (rdna4 && src0->ne[0] >= (int64_t(1) << 32) / (int64_t(BN)*int64_t(sizeof(float)))) {
+         return false;
+     }
+     const int M = src0->ne[1];
+-- 
+2.56.1
+

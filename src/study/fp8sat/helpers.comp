@@ -1,0 +1,23 @@
+#version 450
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer In { float x[]; };
+layout(std430, binding = 1) buffer Out { uint o[]; };
+layout(push_constant) uniform PC { float one; uint flag; uint n; uint count; } pc;
+uint bits(floate4m3_t v) { return uint(floate4m3BitsToUintEXT(v)); }
+floate4m3_t cp(float v) { return floate4m3_t(v); }
+void cs(out floate4m3_t r, float v) { saturatedConvertEXT(r, v); }
+
+floate4m3_t h_plain(float w) { return cp(w); }
+void h_sat(out floate4m3_t r, float w) { cs(r, w); }
+floate4m3_t h_mixed(float w, out floate4m3_t s) { cs(s, w); return cp(w); }
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+  float v = x[i];
+  floate4m3_t a = h_plain(v);
+  floate4m3_t b; h_sat(b, v);
+  floate4m3_t s2; floate4m3_t a2 = h_mixed(v * pc.one, s2);
+  o[2*i] = bits(a2); o[2*i+1] = bits(s2);
+}

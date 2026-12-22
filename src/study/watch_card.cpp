@@ -55,10 +55,13 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 using namespace watch;
@@ -947,6 +950,93 @@ int scope_procs(const Scope & sc) {
     return (int) std::count(s.begin(), s.end(), '\n');
 }
 
+// A write to a file can wait for seconds while the disk is busy (measured: fflush of the guard's CSV), so the sampling
+// loop only queues its lines and this thread writes them. The lock is never held during a write.
+class GuardWriter {
+public:
+    GuardWriter(FILE * csv, const Guard & to) : csv_(csv), to_(to), th_([this] { run(); }) {}
+    ~GuardWriter() { finish(); }
+    // Queues one CSV row. Past kMaxRows rows waiting (a disk stall of many seconds at a short period), the row is
+    // dropped and counted: memory stays bounded, and notes are never dropped.
+    void row(const char * line) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (rows_ >= kMaxRows) {
+                ++dropped_;
+                return;
+            }
+            ++rows_;
+            q_.push_back({false, line});
+        }
+        cv_.notify_one();
+    }
+    void note(const std::string & line) { push({true, line}); }
+    // Writes what is queued and ends the thread.
+    void finish() {
+        if (!th_.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> l(m_);
+            done_ = true;
+        }
+        cv_.notify_one();
+        th_.join();
+    }
+    // Rows the cap dropped. Read after finish().
+    long long dropped() const { return dropped_; }
+
+private:
+    static constexpr long long kMaxRows = 65536;  // about 5 MB with the std::string objects (a row is ~26 B of text)
+    struct Line {
+        bool note;
+        std::string text;
+    };
+    void push(Line line) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            q_.push_back(std::move(line));
+        }
+        cv_.notify_one();
+    }
+    void run() {
+        std::unique_lock<std::mutex> l(m_);
+        std::vector<Line> batch;  // outside the loop: keeps its capacity between ticks
+        while (true) {
+            cv_.wait(l, [this] { return done_ || !q_.empty(); });
+            if (q_.empty()) {
+                return;
+            }
+            batch.clear();
+            batch.swap(q_);
+            l.unlock();
+            long long rows = 0;
+            for (const Line & line : batch) {
+                if (line.note) {
+                    guard_note(to_, line.text);
+                } else if (csv_) {
+                    ++rows;
+                    std::fputs(line.text.c_str(), csv_);
+                }
+            }
+            if (csv_) {
+                std::fflush(csv_);
+            }
+            l.lock();
+            rows_ -= rows;
+        }
+    }
+    FILE * csv_;
+    const Guard & to_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::vector<Line> q_;
+    long long rows_ = 0;     // CSV rows queued or being written; guarded by m_
+    long long dropped_ = 0;  // only touched under m_ (row) and after finish()
+    bool done_ = false;
+    std::thread th_;  // last: it uses the members above
+};
+
 int guard_main(int argc, char ** argv) {
     long pid = 0;
     std::string hot_file, mem_file, log, csv_path;
@@ -1016,6 +1106,7 @@ int guard_main(int argc, char ** argv) {
     bool termed = false, killed = false, group = false, mem_warned = false;
     std::vector<double> gaps;
     double hot_max = -1, hot_max_t = 0, mem_max = -1, last_t = -1;
+    GuardWriter out(csv, note_to);
     while (true) {
         const int64_t m0 = now_ns(CLOCK_MONOTONIC);
         const double hot = read_temp_strict(hot_file, 1e-3);
@@ -1036,10 +1127,9 @@ int guard_main(int argc, char ** argv) {
             mem_max = memt;
         }
         if (csv) {
-            std::fprintf(csv, "%.6f,%.1f,%.1f,%.0f\n", t, hot_ok ? hot : -1.0, mem_ok ? memt : -1.0, (m1 - m0) * 1e-3);
-            if (count % 25 == 0 || !termed) {
-                std::fflush(csv);
-            }
+            char row[128];
+            std::snprintf(row, sizeof row, "%.6f,%.1f,%.1f,%.0f\n", t, hot_ok ? hot : -1.0, mem_ok ? memt : -1.0, (m1 - m0) * 1e-3);
+            out.row(row);
         }
         if (!termed) {
             if (!running(job)) {
@@ -1055,7 +1145,7 @@ int guard_main(int argc, char ** argv) {
             }
             if (!mem_file.empty() && !mem_ok && !mem_warned && why.empty()) {
                 mem_warned = true;
-                guard_note(note_to, "WARNING: memory temperature unreadable (" + mem_file + " gave no usable number) at t=" + fmt("%.3f", t) +
+                out.note("WARNING: memory temperature unreadable (" + mem_file + " gave no usable number) at t=" + fmt("%.3f", t) +
                                         " s; the hotspot reads fine, so this is not a stop");
             }
             if (!why.empty()) {
@@ -1064,7 +1154,7 @@ int guard_main(int argc, char ** argv) {
                 termed = true;
                 t_term = now_ns(CLOCK_MONOTONIC);
                 scope_signal(scope, "TERM");
-                guard_note(note_to, "THERMAL STOP: " + why + " at t=" + fmt("%.3f", t) + " s of the guard (" + utc_now() +
+                out.note("THERMAL STOP: " + why + " at t=" + fmt("%.3f", t) + " s of the guard (" + utc_now() +
                                         "), limit " + fmt("%.0f", stop_hot) + " C; TERM sent to the job's " +
                                         (group ? "process group " : "process (it leads no group) ") + std::to_string(pid) +
                                         (scope.name.empty() ? "" : " and to its scope " + scope.name) + ", " +
@@ -1080,11 +1170,11 @@ int guard_main(int argc, char ** argv) {
                 killed = true;
                 ::kill(group ? -job : job, SIGKILL);
                 scope_signal(scope, "KILL");
-                guard_note(note_to, "THERMAL STOP: still running " + fmt("%.0f", kill_after_ms) + " ms after TERM at t=" + fmt("%.3f", t) +
+                out.note("THERMAL STOP: still running " + fmt("%.0f", kill_after_ms) + " ms after TERM at t=" + fmt("%.3f", t) +
                                         " s (" + utc_now() + "); KILL sent to the job's " + (group ? "process group " : "process ") +
                                         std::to_string(pid) + (scope.name.empty() ? "" : " and to its scope " + scope.name));
             } else if (killed && now_ns(CLOCK_MONOTONIC) - t_term >= kill_after + 5000000000LL) {
-                guard_note(note_to, "THERMAL STOP: the job's " + std::string(group ? "group" : "process") +
+                out.note("THERMAL STOP: the job's " + std::string(group ? "group" : "process") +
                                         " is still there 5 s after KILL (a zombie nobody waited for, or a process stuck in the driver); the guard ends");
                 break;
             }
@@ -1106,8 +1196,13 @@ int guard_main(int argc, char ** argv) {
             ::usleep(10000);
         }
     }
+    out.finish();
     if (csv) {
-        std::fprintf(csv, "# samples=%lld missed_slots=%lld\n", (long long) count, (long long) missed);
+        std::fprintf(csv, "# samples=%lld missed_slots=%lld", (long long) count, (long long) missed);
+        if (out.dropped()) {
+            std::fprintf(csv, " dropped_rows=%lld", out.dropped());
+        }
+        std::fprintf(csv, "\n");
         std::fclose(csv);
     }
     guard_note(note_to, "guard: " + std::to_string(count) + " samples over " + fmt("%.3f", (now_ns(CLOCK_MONOTONIC) - t0) * 1e-9) +

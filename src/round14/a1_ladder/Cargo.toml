@@ -1,0 +1,8 @@
+[package]
+name = "a1_ladder"
+version = "0.1.0"
+edition = "2021"
+description = "Round 14 A1: runs the memory-clock ladder and labels its points by the Round 9 rule"
+publish = false
+
+[dependencies]

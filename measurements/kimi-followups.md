@@ -152,3 +152,16 @@ Folder: `kimi-followups/pinned-fsr-item3-1/item3/pinned/`. Pinned flat at `1124 
 
 - **HIP result:** `warm=150` completely eliminated Round 10's SCLK ramp (`<0.1%` clock spread across all 19 counted repetitions on every repeat; `0.82%` repeat-to-repeat spread on `hip-base-p` cycles, `0.83%` in ns). Both `hip-base-r` (`251.2–252.4 ns`) and `hip-base-p` (`167.7–169.1 ns`) agree within `1.4 ns` with Part A's independent `r9_lat` `1124 MHz` GDDR6 measurements (`251.32 ns` random, `167.73 ns` page). Note that `analyse_item3.py`'s legacy `690–720 cyc` `hip_base_cold_r` reference band was calibrated at `1408 MHz` MCLK rather than `1124 MHz`.
 - **Vulkan gap (open):** In the same pinned window, `s1-vk-r1..3` failed immediately (`VERDICT vkgame spv: FAIL cannot read spv/r9_evict.spv`) because the wrapper set `VK_SPV_DIR` instead of `VKG_SPV`, and `item3/analysis.txt` consequently exited with a Python traceback on the missing Vulkan rows. Full Vulkan-vs-HIP Item 3 Step 1 causal closure therefore remains open until `vkr10` is rerun with `VKG_SPV`.
+
+## Errata (2026-12-02)
+
+Added after an outside check of the archive bundles (`build/upstream-prep/archives/review-codex/out/report.md`,
+section 3). The text above is left as it was.
+
+- **Part C, line 136.** The `default` control's spread is 0.83 %, not "`<0.8%`" (max minus min over the median).
+- **Part C, setup (line 98).** The kept logs do not show these settings, so they rest on the run scripts alone: the
+  128 decode steps, `MemoryMax=10G` and `MemorySwapMax=0`, the 95 / 100 C guard limits, and displays off for the
+  whole session. The ROCm patch version of the runtime is not in the logs either; the before and after manifests
+  record the host toolchain (10.1.0), not the ROCm that the vLLM environment brings.
+- **Part C, line 135.** The percentages are rounded comparisons: the group medians give -31.5 % (default to compiled
+  without graphs) and +39.2 % (compiled without graphs to eager), against the stated -31 % and +38 %.

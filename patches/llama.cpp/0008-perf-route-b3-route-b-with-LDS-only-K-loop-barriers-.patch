@@ -1,0 +1,134 @@
+From ed088817d527fc3a4d60c3e71323d96e60bd0f79 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:31:24 -0800
+Subject: [PATCH] perf: route b3, route b with LDS-only K-loop barriers on RDNA
+ 4
+
+Between route b's two K-loop barriers the threads share only LDS; the global loads land in
+registers. __syncthreads() also waits for those loads and invalidates the cache (global_inv per
+barrier, from the disassembly in the round 4 review). Route b3 keeps route b's tile, BK and WMMA
+order and swaps both barriers for an LDS-only fence + s_barrier. Selected by
+GGML_HIP_FP8_ROUTE=b3; route b is unchanged. In the tree this commit was picked from, b3 read
+prompts 1.4-2.1 % faster on an 8B model, with full logits bit-identical to route b.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5cc17d83a5be810254315e8f929eb7f39b041803)
+---
+ ggml/src/ggml-cuda/fp8.cu  | 33 +++++++++++++++++++++++++++------
+ ggml/src/ggml-cuda/fp8.cuh |  9 ++++++---
+ 2 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fp8.cu b/ggml/src/ggml-cuda/fp8.cu
+index d4aa884ea..3173a2ca3 100644
+--- a/ggml/src/ggml-cuda/fp8.cu
++++ b/ggml/src/ggml-cuda/fp8.cu
+@@ -353,10 +353,24 @@ static __device__ __forceinline__ uint32_t fp8_widen_gfx12(const uint32_t word)
+ }
+ #endif // defined(RDNA4)
+ 
++// Route b3: route b's two K-loop barriers order only the LDS. Between them the threads share nothing but LDS (the global
++// loads land in registers), and __syncthreads() would also wait for those loads and invalidate the cache.
++template <bool lds_only>
++static __device__ __forceinline__ void fp8_wmma_barrier() {
++    if constexpr (lds_only) {
++        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++        __builtin_amdgcn_s_barrier();
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++    } else {
++        __syncthreads();
++    }
++}
++
+ // dst[n][m] = scale * sum_k w[m][k] * y[n][k]. On gfx11 the activations are rounded to F16 while staging, in the same pair
+ // order as the widened weights (k0, k2, k1, k3), which leaves the dot products unchanged; gfx12 widening is exact and
+ // keeps the natural k order. WMMA takes the activations as A and the weights as B, so each accumulator lane runs along m
+ // and the stores are contiguous.
++template <bool lds_only_barrier = false>
+ static __global__ void __launch_bounds__(fp8_wmma::NT) mul_mat_fp8_wmma(
+         const uint8_t * __restrict__ w, const float * __restrict__ y, float * __restrict__ dst, const float * __restrict__ scale,
+         const int M, const int N, const int K) {
+@@ -561,12 +575,12 @@ static __global__ void __launch_bounds__(fp8_wmma::NT) mul_mat_fp8_wmma(
+     load(0);
+     for (int k = 0; k < K; k += BK) {
+         stage();
+-        __syncthreads();
++        fp8_wmma_barrier<lds_only_barrier>();
+         if (k + BK < K) {
+             load(k + BK);
+         }
+         compute();
+-        __syncthreads();
++        fp8_wmma_barrier<lds_only_barrier>();
+     }
+ 
+     const float s = *scale;
+@@ -595,7 +609,9 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+         const ggml_tensor * weight_scale) {
+     using namespace fp8_wmma;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    const bool rdna4 = GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_fp8_route() == ggml_fp8_route::B;
++    const ggml_fp8_route route = ggml_cuda_fp8_route();
++    const bool rdna4 = GGML_CUDA_CC_IS_RDNA4(cc) && (route == ggml_fp8_route::B || route == ggml_fp8_route::B3);
++    const bool lds_only = rdna4 && route == ggml_fp8_route::B3;
+     if ((!GGML_CUDA_CC_IS_RDNA3(cc) && !rdna4) ||
+             src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+             !weight_scale || weight_scale->type != GGML_TYPE_F32 || ggml_nelements(weight_scale) != 1 ||
+@@ -609,13 +625,18 @@ bool ggml_cuda_mul_mat_fp8_wmma(
+     const int K = src0->ne[0];
+     const int N = src1->ne[1];
+     const dim3 block_nums(M/BM, (N + BN - 1)/BN, 1);
+-    mul_mat_fp8_wmma<<<block_nums, NT, 0, ctx.stream()>>>(
+-        (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, (const float *) weight_scale->data, M, N, K);
++    if (lds_only) {
++        mul_mat_fp8_wmma<true><<<block_nums, NT, 0, ctx.stream()>>>(
++            (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, (const float *) weight_scale->data, M, N, K);
++    } else {
++        mul_mat_fp8_wmma<<<block_nums, NT, 0, ctx.stream()>>>(
++            (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, (const float *) weight_scale->data, M, N, K);
++    }
+     CUDA_CHECK(cudaGetLastError());
+     if (rdna4) {
+         static bool logged = false;
+         if (!logged) {
+-            GGML_LOG_INFO("%s: FP8 x F32 WMMA kernel on RDNA 4\n", __func__);
++            GGML_LOG_INFO("%s: FP8 x F32 WMMA kernel on RDNA 4%s\n", __func__, lds_only ? " (LDS-only barriers, route b3)" : "");
+             logged = true;
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/fp8.cuh b/ggml/src/ggml-cuda/fp8.cuh
+index ed2c3fb0f..9908d88d6 100644
+--- a/ggml/src/ggml-cuda/fp8.cuh
++++ b/ggml/src/ggml-cuda/fp8.cuh
+@@ -5,7 +5,7 @@
+ #include <cctype>
+ #include <cstdlib>
+ 
+-enum class ggml_fp8_route { OFF, B0, B };
++enum class ggml_fp8_route { OFF, B0, B, B3 };
+ 
+ // Parses GGML_HIP_FP8_ROUTE once; unset, "" or "off" give OFF.
+ inline ggml_fp8_route ggml_cuda_fp8_route() {
+@@ -31,7 +31,10 @@ inline ggml_fp8_route ggml_cuda_fp8_route() {
+         if (eq(env, "b")) {
+             return ggml_fp8_route::B;
+         }
+-        GGML_LOG_WARN("%s: unknown GGML_HIP_FP8_ROUTE=%s (accepted: off, b0, b); using off\n", __func__, env);
++        if (eq(env, "b3")) {
++            return ggml_fp8_route::B3;
++        }
++        GGML_LOG_WARN("%s: unknown GGML_HIP_FP8_ROUTE=%s (accepted: off, b0, b, b3); using off\n", __func__, env);
+         return ggml_fp8_route::OFF;
+     }();
+     return route;
+@@ -41,7 +44,7 @@ bool ggml_cuda_mul_mat_fp8(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const ggml_tensor * weight_scale = nullptr);
+ 
+-// HIP/RDNA 3, and RDNA 4 with GGML_HIP_FP8_ROUTE=b: FP8 x F32 matmul with WMMA for more than 8 columns, the per-tensor
++// HIP/RDNA 3, and RDNA 4 with GGML_HIP_FP8_ROUTE=b or b3: FP8 x F32 matmul with WMMA for more than 8 columns, the per-tensor
+ // scale applied in the epilogue.
+ // Returns false if the shape, layout or GPU does not fit.
+ bool ggml_cuda_mul_mat_fp8_wmma(
+-- 
+2.56.1
+

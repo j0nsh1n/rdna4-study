@@ -1,0 +1,68 @@
+From 21dc6a41b1d1ae78e2a4c36ec4368035744ef4c9 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:45:55 -0800
+Subject: [PATCH 09/11] [AMDGPU] Only treat the trailing-block branch as an
+ epilog return when the function returns a value
+
+A void function has no epilog, so its branch to an empty last block is not a
+return and needs no v_nop. Test: wmma-hazard-no-epilog.mir.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lib/Target/AMDGPU/GCNHazardRecognizer.cpp |  5 ++--
+ .../CodeGen/AMDGPU/wmma-hazard-no-epilog.mir  | 26 +++++++++++++++++++
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AMDGPU/wmma-hazard-no-epilog.mir
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+index 344367623..36f1cdafc 100644
+--- a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+@@ -2680,9 +2680,10 @@ bool GCNHazardRecognizer::fixWMMAHazards(MachineInstr *MI) {
+     auto BranchesToEpilog = [](const MachineInstr &I) {
+       if (I.getOpcode() != AMDGPU::S_BRANCH || !I.getOperand(0).isMBB())
+         return false;
++      const MachineFunction &MF = *I.getMF();
+       const MachineBasicBlock *Target = I.getOperand(0).getMBB();
+-      return Target->empty() && Target->succ_empty() &&
+-             Target == &I.getMF()->back();
++      return Target->empty() && Target->succ_empty() && Target == &MF.back() &&
++             !MF.getInfo<SIMachineFunctionInfo>()->returnsVoid();
+     };
+     const bool IsBoundary = MI->isCall() || MI->isIndirectBranch() ||
+                             (MI->isReturn() && !EndsWave) ||
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-hazard-no-epilog.mir b/llvm/test/CodeGen/AMDGPU/wmma-hazard-no-epilog.mir
+new file mode 100644
+index 000000000..ab5a510d9
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/wmma-hazard-no-epilog.mir
+@@ -0,0 +1,26 @@
++# RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1201 -run-pass=post-RA-hazard-rec -o - %s | FileCheck %s
++
++# A function that returns void has no epilog: a branch to an empty last block
++# is not a return, so the WMMA before it needs no v_nop.
++
++# CHECK-LABEL: name: kernel_branch_to_empty_end
++# CHECK: V_WMMA_F32_16X16X16_F16_w32_twoaddr
++# CHECK-NEXT: S_BRANCH
++---
++name: kernel_branch_to_empty_end
++tracksRegLiveness: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $vgpr0_vgpr1_vgpr2_vgpr3_vgpr4_vgpr5_vgpr6_vgpr7, $vgpr8_vgpr9_vgpr10_vgpr11, $vgpr12_vgpr13_vgpr14_vgpr15, $sgpr0
++    S_CMP_GT_I32 $sgpr0, 0, implicit-def $scc
++    S_CBRANCH_SCC1 %bb.2, implicit $scc
++
++  bb.1:
++    successors: %bb.2
++    liveins: $vgpr0_vgpr1_vgpr2_vgpr3_vgpr4_vgpr5_vgpr6_vgpr7, $vgpr8_vgpr9_vgpr10_vgpr11, $vgpr12_vgpr13_vgpr14_vgpr15
++    early-clobber renamable $vgpr0_vgpr1_vgpr2_vgpr3_vgpr4_vgpr5_vgpr6_vgpr7 = V_WMMA_F32_16X16X16_F16_w32_twoaddr 8, killed $vgpr8_vgpr9_vgpr10_vgpr11, 8, killed $vgpr12_vgpr13_vgpr14_vgpr15, 8, killed $vgpr0_vgpr1_vgpr2_vgpr3_vgpr4_vgpr5_vgpr6_vgpr7, 0, 0, implicit $exec
++    S_BRANCH %bb.2
++
++  bb.2:
++...
+-- 
+2.56.1
+

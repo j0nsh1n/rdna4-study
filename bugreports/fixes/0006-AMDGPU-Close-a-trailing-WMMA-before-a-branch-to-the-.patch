@@ -1,0 +1,75 @@
+From cc54939ca044c942f9456f1d332619eaa9bb6854 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:23:02 -0800
+Subject: [PATCH 6/8] [AMDGPU] Close a trailing WMMA before a branch to the
+ epilog block
+
+With several returns to a shader epilog, SILateBranchLowering turns each
+SI_RETURN_TO_EPILOG into an S_BRANCH to an empty block at the end of the
+function, so the hazard recognizer saw no return. Such a branch now counts as
+a boundary and gets the v_nop.
+
+Test: wmma-hazard-epilog.ll ps_two_returns (red without the change).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../lib/Target/AMDGPU/GCNHazardRecognizer.cpp | 12 ++++++++++-
+ .../test/CodeGen/AMDGPU/wmma-hazard-epilog.ll | 21 +++++++++++++++++++
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+index b2dc04ffe..344367623 100644
+--- a/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
+@@ -2675,8 +2675,18 @@ bool GCNHazardRecognizer::fixWMMAHazards(MachineInstr *MI) {
+                           Opc == AMDGPU::S_ENDPGM_SAVED ||
+                           Opc == AMDGPU::S_ENDPGM_ORDERED_PS_DONE ||
+                           Opc == AMDGPU::S_CODE_END;
++    // SILateBranchLowering turns several returns to the epilog into branches
++    // to an empty block at the end of the function.
++    auto BranchesToEpilog = [](const MachineInstr &I) {
++      if (I.getOpcode() != AMDGPU::S_BRANCH || !I.getOperand(0).isMBB())
++        return false;
++      const MachineBasicBlock *Target = I.getOperand(0).getMBB();
++      return Target->empty() && Target->succ_empty() &&
++             Target == &I.getMF()->back();
++    };
+     const bool IsBoundary = MI->isCall() || MI->isIndirectBranch() ||
+-                            (MI->isReturn() && !EndsWave);
++                            (MI->isReturn() && !EndsWave) ||
++                            BranchesToEpilog(*MI);
+     if (!IsBoundary)
+       return false;
+ 
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll b/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
+index dd5899c60..ac4230423 100644
+--- a/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
++++ b/llvm/test/CodeGen/AMDGPU/wmma-hazard-epilog.ll
+@@ -15,3 +15,24 @@ define amdgpu_ps <8 x float> @ps_to_epilog(<8 x float> %c, <8 x half> %a, <8 x h
+   %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %b, <8 x float> %c)
+   ret <8 x float> %d
+ }
++
++; With two returns to the epilog, both become branches to an empty block at
++; the end of the function, and each needs the v_nop.
++; CHECK-LABEL: ps_two_returns:
++; CHECK:       v_wmma_f32_16x16x16_f16
++; CHECK-NEXT:  v_nop
++; CHECK-NEXT:  s_branch [[END:.LBB[0-9_]+]]
++; CHECK:       v_wmma_f32_16x16x16_f16
++; CHECK-NEXT:  v_nop
++; CHECK-NEXT:  s_branch [[END]]
++define amdgpu_ps <8 x float> @ps_two_returns(<8 x float> %c, <8 x half> %a, <8 x half> %b, i32 inreg %cond) {
++entry:
++  %k = icmp sgt i32 %cond, 0
++  br i1 %k, label %r1, label %r2
++r1:
++  %d1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %b, <8 x float> %c)
++  ret <8 x float> %d1
++r2:
++  %d2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %b, <8 x half> %a, <8 x float> %c)
++  ret <8 x float> %d2
++}
+-- 
+2.56.1
+

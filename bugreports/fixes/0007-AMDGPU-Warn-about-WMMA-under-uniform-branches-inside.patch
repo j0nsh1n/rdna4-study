@@ -1,0 +1,216 @@
+From 5270b099be5c6e36f964129246382190a201fef9 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:23:02 -0800
+Subject: [PATCH 7/8] [AMDGPU] Warn about WMMA under uniform branches inside
+ divergent regions
+
+The warning looked at blocks directly control-dependent on a divergent
+branch only. A uniform branch inside a divergent region (after a divergent
+early return, inside a divergent loop, or nested in a divergent if) also runs
+for the reached lanes only, so the marking now repeats from every newly
+marked block.
+
+Tests: nested_uniform_in_div_o2, uniform_if_in_div_loop,
+early_ret_then_uniform_if, bad_swmmac_if warn at -O0 and -O2;
+good_uniform_after_divergent_join stays silent.
+Not covered: calls to functions that run WMMA, and llvm.amdgcn.kill.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Target/AMDGPU/SIAnnotateControlFlow.cpp   |  31 +++--
+ .../AMDGPU/wmma-divergent-cf-warning.ll       | 125 ++++++++++++++++++
+ 2 files changed, 145 insertions(+), 11 deletions(-)
+
+diff --git a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+index a1aabc7cd..cf86d6f97 100644
+--- a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
++++ b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+@@ -152,23 +152,32 @@ void SIAnnotateControlFlow::warnWMMAUnderDivergentBranch() {
+ 
+   PostDominatorTree PDT(*F);
+   SmallPtrSet<BasicBlock *, 16> Divergent;
++  SmallVector<BasicBlock *, 16> Worklist;
+ 
+-  for (BasicBlock &X : *F) {
+-    auto *Term = dyn_cast<CondBrInst>(X.getTerminator());
+-    if (!Term || isUniform(Term))
+-      continue;
+-
+-    // Classic control dependence: blocks between a successor and X's
+-    // immediate post-dominator run only for the lanes taking that edge.
+-    auto *XNode = PDT.getNode(&X);
++  // Classic control dependence: blocks between a successor and X's immediate
++  // post-dominator run only for the lanes taking that edge.
++  auto MarkControlDependents = [&](BasicBlock *X) {
++    auto *XNode = PDT.getNode(X);
+     auto *IPDom = XNode ? XNode->getIDom() : nullptr;
+-    for (BasicBlock *S : successors(&X))
++    for (BasicBlock *S : successors(X))
+       for (auto *N = PDT.getNode(S); N && N != IPDom; N = N->getIDom()) {
+-        if (!N->getBlock())
++        BasicBlock *B = N->getBlock();
++        if (!B)
+           break;
+-        Divergent.insert(N->getBlock());
++        if (Divergent.insert(B).second)
++          Worklist.push_back(B);
+       }
++  };
++
++  for (BasicBlock &X : *F) {
++    auto *Term = dyn_cast<CondBrInst>(X.getTerminator());
++    if (Term && !isUniform(Term))
++      MarkControlDependents(&X);
+   }
++  // A branch inside a divergent region, even a uniform one, runs only for the
++  // lanes that reached it, and so do the blocks it controls.
++  while (!Worklist.empty())
++    MarkControlDependents(Worklist.pop_back_val());
+ 
+   static const char Msg[] =
+       "WMMA/SWMMAC in lane-divergent control flow ignores EXEC: it reads and "
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
+index 88bc71b34..70d9b558a 100644
+--- a/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
++++ b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
+@@ -9,8 +9,13 @@
+ ; CHECK: warning: {{.*}} in function bad_if {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
+ ; CHECK: warning: {{.*}} in function bad_early_return {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
+ ; CHECK: warning: {{.*}} in function bad_perlane_loop {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function nested_uniform_in_div_o2 {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function uniform_if_in_div_loop {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function early_ret_then_uniform_if {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function bad_swmmac_if {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
+ 
+ declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
++declare <8 x float> @llvm.amdgcn.swmmac.f32.16x16x32.f16.v8f32.v8f16.v16f16.i16(<8 x half>, <16 x half>, <8 x float>, i16)
+ declare i32 @llvm.amdgcn.workitem.id.x()
+ 
+ define amdgpu_kernel void @bad_if(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
+@@ -117,3 +122,123 @@ join:
+   store <8 x float> %d, ptr addrspace(1) %go
+   ret void
+ }
++
++; Uniform branches inside a divergent region only run for the lanes that
++; reached them.
++define amdgpu_kernel void @nested_uniform_in_div_o2(ptr addrspace(1) %pa, ptr addrspace(1) %out, ptr addrspace(1) %side, i32 %n, i32 %flag) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %div = icmp slt i32 %l, %n
++  br i1 %div, label %outer_then, label %end
++outer_then:
++  %gs = getelementptr i32, ptr addrspace(1) %side, i64 %i
++  store i32 %l, ptr addrspace(1) %gs
++  %uni = icmp sgt i32 %flag, 0
++  br i1 %uni, label %inner_then, label %outer_join
++inner_then:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %outer_join
++outer_join:
++  br label %end
++end:
++  ret void
++}
++
++define amdgpu_kernel void @uniform_if_in_div_loop(ptr addrspace(1) %pa, ptr addrspace(1) %trip, ptr addrspace(1) %out, i32 %flag) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gt = getelementptr i32, ptr addrspace(1) %trip, i64 %i
++  %t = load i32, ptr addrspace(1) %gt
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  br label %loop
++loop:
++  %k = phi i32 [ 0, %entry ], [ %k1, %latch ]
++  %c = phi <8 x float> [ zeroinitializer, %entry ], [ %c_next, %latch ]
++  %uni = icmp sgt i32 %flag, 0
++  br i1 %uni, label %do_wmma, label %latch
++do_wmma:
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> %c)
++  br label %latch
++latch:
++  %c_next = phi <8 x float> [ %c, %loop ], [ %d, %do_wmma ]
++  %k1 = add i32 %k, 1
++  %more = icmp slt i32 %k1, %t
++  br i1 %more, label %loop, label %done
++done:
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %c_next, ptr addrspace(1) %go
++  ret void
++}
++
++define amdgpu_kernel void @early_ret_then_uniform_if(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n, i32 %flag) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gone = icmp sge i32 %l, %n
++  br i1 %gone, label %exit, label %work
++exit:
++  ret void
++work:
++  %uni = icmp sgt i32 %flag, 0
++  br i1 %uni, label %do_wmma, label %done
++do_wmma:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %done
++done:
++  ret void
++}
++
++define amdgpu_kernel void @bad_swmmac_if(ptr addrspace(1) %pa, ptr addrspace(1) %pb, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %gb = getelementptr <16 x half>, ptr addrspace(1) %pb, i64 %i
++  %b = load <16 x half>, ptr addrspace(1) %gb
++  %d = call <8 x float> @llvm.amdgcn.swmmac.f32.16x16x32.f16.v8f32.v8f16.v16f16.i16(<8 x half> %a, <16 x half> %b, <8 x float> zeroinitializer, i16 0)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %end
++end:
++  ret void
++}
++
++; A uniform branch after the divergent branch has joined runs for every lane.
++define amdgpu_kernel void @good_uniform_after_divergent_join(ptr addrspace(1) %pa, ptr addrspace(1) %out, ptr addrspace(1) %side, i32 %n, i32 %flag) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %div_then, label %join
++div_then:
++  %gs = getelementptr i32, ptr addrspace(1) %side, i64 %i
++  store i32 %l, ptr addrspace(1) %gs
++  br label %join
++join:
++  %uni = icmp sgt i32 %flag, 0
++  br i1 %uni, label %do_wmma, label %end
++do_wmma:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %end
++end:
++  ret void
++}
+-- 
+2.56.1
+

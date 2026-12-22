@@ -294,3 +294,28 @@ bash scripts/round12/build_round12.sh
 bash scripts/round12/run_round12.sh --out runs/round12-repro
 bash scripts/round12/run_async_overlap.sh --out runs/round12-async-repro
 ```
+
+## Errata (2026-12-02)
+
+Added after an outside check of the archive bundles (`build/upstream-prep/archives/review-codex/out/report.md`,
+section 3). The text above is left as it was; this list says which of its figures no kept log backs.
+
+- **Section 1, first run (`kimi-followups/vk_wgp/`).** Its timing, break and fault logs were not kept; only the
+  shader listings were. So the first table's `cyc/bar` medians, ranges and clock estimates (lines 47 to 56), the
+  ~10-cycle loop control, the deliberate break's `19.98` and the `0` kernel faults (line 43) cannot be re-traced.
+  The first LDS bandwidth result (line 58) was already marked as lost. The 2026-11-27 rerun (`round12-run3-wgp/`) is
+  kept and backs the fix-pass table.
+- **Section 1, HIP reference columns.** The `~28.1` / `~93.2` pairs come from `scheduling-and-clocks.md` (the
+  `barrier-cu` and `barrier-wgp` logs of `proxy/20261117T165519Z-sched`), not from `lds-and-special-loads.md` as the
+  column header says.
+- **Section 2, first run (`runv2`).** No deliberate-break output or fault capture was found for the claims on line 88.
+  The first run's `0.04–0.35 ms` priority comparison (lines 9 and 99) is not backed as a chain-80 comparison by the
+  kept table inputs.
+- **Section 2, fix pass.** The `3163–3220 MHz` SCLK range on line 103 has no stated selection rule and does not match
+  the per-arm HIP medians (one arm's median is 3225 MHz). The 92 C thermal stop is logged for the graphics side; the
+  kept files do not show the same limit in the HIP program. The 369 / 58838 iteration counts are set by the runner
+  but not printed in the timing logs.
+- **Section 5, line 25.** The `1.24–2.00x` range is the fix pass's; the first run's equal-thread range was
+  `1.35–2.07x`.
+- **Section 5, line 266.** Not "`buffer_load_b32` for every pair": the wave32 listings (`sg32_card_8w_{ref,K1_L2}.s`)
+  use `buffer_load_b64`; the wave64 listings use `buffer_load_b32`.

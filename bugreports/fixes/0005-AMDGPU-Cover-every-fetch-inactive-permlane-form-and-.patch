@@ -1,0 +1,640 @@
+From a3aac558c2b3d30f3e967bd05151630a5d3db2ae Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:45:10 -0800
+Subject: [PATCH 5/5] [AMDGPU] Cover every fetch-inactive permlane form and
+ every sinking pass
+
+The first version guarded only Sink and InstCombine, only permlane16 and
+permlanex16, only direct users, and any operand. Review showed MachineSink,
+LICM, a no-op bitcast in the branch and the gfx12 .var forms still moved the
+source under the mask.
+
+Add isReadFromInactiveLanes (Transforms/Utils/Local): true when a value
+reaches, through bitcast, freeze or single-input (LCSSA) phis, a cross-lane
+operand of permlane16/x16 (src0), permlane16/x16.var (src0) or
+permlane16/32.swap (both inputs) whose fetch-inactive flag is not constant
+false. Sink, InstCombine and LICM use it. SIInstrInfo::isSafeToSink refuses
+a def that reaches a fetch-inactive V_PERMLANE*16(_VAR) src0 through copies,
+which covers MachineSink.
+
+Verified: new lit cases (bitcast, .var, old-operand-only control, LICM with
+and without fetch-inactive, VALU source with and without); seven break tests
+each turn a test red (MachineSink guard off, no bitcast, no LCSSA phi, no
+.var, every operand blocking); CodeGen/AMDGPU, Transforms/Sink,
+InstCombine, LICM lit: same 9 failures as the unpatched baseline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ llvm/include/llvm/Transforms/Utils/Local.h    |  5 ++
+ llvm/lib/Target/AMDGPU/SIInstrInfo.cpp        | 46 ++++++++++
+ .../InstCombine/InstructionCombining.cpp      | 18 +---
+ llvm/lib/Transforms/Scalar/LICM.cpp           |  4 +
+ llvm/lib/Transforms/Scalar/Sink.cpp           | 19 ++---
+ llvm/lib/Transforms/Utils/Local.cpp           | 75 ++++++++++++++++
+ .../AMDGPU/permlane16-fetch-inactive-sink.ll  | 46 ++++++++++
+ .../AMDGPU/permlane-fetch-inactive-sink.ll    | 67 ++++++++++++++-
+ .../LICM/amdgpu-permlane-fetch-inactive.ll    | 73 ++++++++++++++++
+ .../Sink/amdgpu-permlane-fetch-inactive.ll    | 85 +++++++++++++++++++
+ 10 files changed, 407 insertions(+), 31 deletions(-)
+ create mode 100644 llvm/test/Transforms/LICM/amdgpu-permlane-fetch-inactive.ll
+
+diff --git a/llvm/include/llvm/Transforms/Utils/Local.h b/llvm/include/llvm/Transforms/Utils/Local.h
+index 195b4582e..779cc84ba 100644
+--- a/llvm/include/llvm/Transforms/Utils/Local.h
++++ b/llvm/include/llvm/Transforms/Utils/Local.h
+@@ -78,6 +78,11 @@ LLVM_ABI bool
+ isInstructionTriviallyDead(Instruction *I,
+                            const TargetLibraryInfo *TLI = nullptr);
+ 
++/// Returns true if \p I must stay where every lane computes it: its value
++/// reaches, possibly through no-op casts, an operand that an AMDGPU permlane
++/// with fetch-inactive reads from lanes that are off at that point.
++LLVM_ABI bool isReadFromInactiveLanes(const Instruction &I);
++
+ /// Return true if the result produced by the instruction would have no side
+ /// effects if it was not used. This is equivalent to checking whether
+ /// isInstructionTriviallyDead would be true if the use count was 0.
+diff --git a/llvm/lib/Target/AMDGPU/SIInstrInfo.cpp b/llvm/lib/Target/AMDGPU/SIInstrInfo.cpp
+index 1758f167c..df0b3a0b0 100644
+--- a/llvm/lib/Target/AMDGPU/SIInstrInfo.cpp
++++ b/llvm/lib/Target/AMDGPU/SIInstrInfo.cpp
+@@ -306,6 +306,49 @@ bool SIInstrInfo::isIgnorableUse(const MachineInstr &MI, unsigned OpIdx) const {
+          isVALU(MI, /*AllowLDSDMA=*/true) && !resultDependsOnExec(MI);
+ }
+ 
++// Whether a value MI defines reaches, through full copies, the source of a
++// permlane with fetch-inactive set (src0_modifiers OP_SEL_0). Such a permlane
++// reads lanes that the branch around it turns off.
++static bool feedsFetchInactivePermlane(const MachineInstr &MI,
++                                       const MachineRegisterInfo &MRI,
++                                       const SIInstrInfo &TII) {
++  SmallVector<Register, 4> Worklist;
++  SmallSet<Register, 8> Visited;
++  for (const MachineOperand &Def : MI.all_defs())
++    if (Def.getReg().isVirtual() && Visited.insert(Def.getReg()).second)
++      Worklist.push_back(Def.getReg());
++
++  while (!Worklist.empty()) {
++    Register Reg = Worklist.pop_back_val();
++    for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(Reg)) {
++      if (UseMI.isFullCopy()) {
++        Register Dst = UseMI.getOperand(0).getReg();
++        if (Dst.isVirtual() && Visited.insert(Dst).second)
++          Worklist.push_back(Dst);
++        continue;
++      }
++      switch (UseMI.getOpcode()) {
++      case AMDGPU::V_PERMLANE16_B32_e64:
++      case AMDGPU::V_PERMLANEX16_B32_e64:
++      case AMDGPU::V_PERMLANE16_VAR_B32_e64:
++      case AMDGPU::V_PERMLANEX16_VAR_B32_e64: {
++        const MachineOperand *Src0 =
++            TII.getNamedOperand(UseMI, AMDGPU::OpName::src0);
++        const MachineOperand *Mods =
++            TII.getNamedOperand(UseMI, AMDGPU::OpName::src0_modifiers);
++        if (Src0 && Src0->isReg() && Src0->getReg() == Reg && Mods &&
++            (Mods->getImm() & SISrcMods::OP_SEL_0))
++          return true;
++        break;
++      }
++      default:
++        break;
++      }
++    }
++  }
++  return false;
++}
++
+ bool SIInstrInfo::isSafeToSink(MachineInstr &MI,
+                                MachineBasicBlock *SuccToSinkTo,
+                                MachineCycleInfo *CI) const {
+@@ -314,6 +357,9 @@ bool SIInstrInfo::isSafeToSink(MachineInstr &MI,
+     return true;
+ 
+   MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
++  if (feedsFetchInactivePermlane(MI, MRI, *this))
++    return false;
++
+   // Check if sinking of MI would create temporal divergent use.
+   for (auto Op : MI.uses()) {
+     if (Op.isReg() && Op.getReg().isVirtual() &&
+diff --git a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+index 034d36128..13132739c 100644
+--- a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+@@ -78,7 +78,6 @@
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Intrinsics.h"
+-#include "llvm/IR/IntrinsicsAMDGPU.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Operator.h"
+@@ -5596,19 +5595,10 @@ bool InstCombinerImpl::tryToSinkInstruction(Instruction *I,
+   if (isa<CatchSwitchInst>(DestBlock->getTerminator()))
+     return false;
+ 
+-  // permlane16/permlanex16 with fetch-inactive read this value from lanes
+-  // that may be off in DestBlock, so it must stay where every lane computes it.
+-  // Same rule as isSafeToMove in Sink.cpp.
+-  for (User *U : I->users()) {
+-    if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+-      if (II->getIntrinsicID() == Intrinsic::amdgcn_permlane16 ||
+-          II->getIntrinsicID() == Intrinsic::amdgcn_permlanex16) {
+-        auto *FI = dyn_cast<ConstantInt>(II->getArgOperand(4));
+-        if (!FI || FI->isOne())
+-          return false;
+-      }
+-    }
+-  }
++  // A permlane with fetch-inactive reads this value from lanes that are off
++  // in DestBlock, so it must stay where every lane computes it.
++  if (isReadFromInactiveLanes(*I))
++    return false;
+ 
+   // Do not sink convergent call instructions.
+   if (auto *CI = dyn_cast<CallInst>(I)) {
+diff --git a/llvm/lib/Transforms/Scalar/LICM.cpp b/llvm/lib/Transforms/Scalar/LICM.cpp
+index 33f6d9acd..1d2734d0e 100644
+--- a/llvm/lib/Transforms/Scalar/LICM.cpp
++++ b/llvm/lib/Transforms/Scalar/LICM.cpp
+@@ -568,6 +568,10 @@ bool llvm::sinkRegion(DomTreeNode *N, const LICMDependencies &Deps,
+           isNotUsedOrFoldableInLoop(I, LoopNestMode ? OutermostLoop : CurLoop,
+                                     &Deps.SafetyInfo, &Deps.TTI, FoldableInLoop,
+                                     LoopNestMode) &&
++          // A permlane with fetch-inactive reads this value from lanes that
++          // are off in the block it would be sunk to, so those lanes must
++          // still compute it.
++          !isReadFromInactiveLanes(I) &&
+           canSinkOrHoistInst(I, Deps, CurLoop, true, Flags)) {
+         if (sink(I, Deps, CurLoop)) {
+           if (!FoldableInLoop) {
+diff --git a/llvm/lib/Transforms/Scalar/Sink.cpp b/llvm/lib/Transforms/Scalar/Sink.cpp
+index 23c9280c7..89b03c077 100644
+--- a/llvm/lib/Transforms/Scalar/Sink.cpp
++++ b/llvm/lib/Transforms/Scalar/Sink.cpp
+@@ -17,11 +17,11 @@
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/IntrinsicInst.h"
+-#include "llvm/IR/IntrinsicsAMDGPU.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Transforms/Scalar.h"
++#include "llvm/Transforms/Utils/Local.h"
+ using namespace llvm;
+ 
+ #define DEBUG_TYPE "sink"
+@@ -65,18 +65,11 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
+         return false;
+   }
+ 
+-  // The permlane16/permlanex16 intrinsics read this value from inactive
+-  // lanes, so it must stay where every lane computes it.
+-  for (User *U : Inst->users()) {
+-    if (auto *II = dyn_cast<IntrinsicInst>(U)) {
+-      if (II->getIntrinsicID() == Intrinsic::amdgcn_permlane16 ||
+-          II->getIntrinsicID() == Intrinsic::amdgcn_permlanex16) {
+-        auto *FI = dyn_cast<ConstantInt>(II->getArgOperand(4));
+-        if (!FI || FI->isOne())
+-          return false;
+-      }
+-    }
+-  }
++  // A permlane with fetch-inactive reads this value from lanes that are off
++  // below the branch the intrinsic sits in, so it must stay where every lane
++  // computes it.
++  if (isReadFromInactiveLanes(*Inst))
++    return false;
+ 
+   return true;
+ }
+diff --git a/llvm/lib/Transforms/Utils/Local.cpp b/llvm/lib/Transforms/Utils/Local.cpp
+index 40544e0d5..c6ac6fa00 100644
+--- a/llvm/lib/Transforms/Utils/Local.cpp
++++ b/llvm/lib/Transforms/Utils/Local.cpp
+@@ -54,6 +54,7 @@
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/IntrinsicsAMDGPU.h"
+ #include "llvm/IR/IntrinsicsWebAssembly.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/MDBuilder.h"
+@@ -412,6 +413,80 @@ bool llvm::isInstructionTriviallyDead(Instruction *I,
+   return wouldInstructionBeTriviallyDead(I, TLI);
+ }
+ 
++namespace {
++/// How a permlane intrinsic reads operands from other lanes.
++struct PermlaneLaneUse {
++  /// Half-open range of operands whose values are read from other lanes.
++  unsigned LaneOpBegin;
++  unsigned LaneOpEnd;
++  /// Operand holding the fetch-inactive flag.
++  unsigned FetchInactiveOp;
++};
++
++/// Returns how permlane intrinsic \p ID reads other lanes, or std::nullopt if
++/// \p ID is not a permlane that can read lanes which are off.
++std::optional<PermlaneLaneUse> getPermlaneLaneUse(Intrinsic::ID ID) {
++  switch (ID) {
++  case Intrinsic::amdgcn_permlane16:
++  case Intrinsic::amdgcn_permlanex16:
++    // <old> <src0> <src1> <src2> <fi> <bound_control>: only src0 is read
++    // from other lanes; <old> stays in the destination register.
++    return PermlaneLaneUse{1, 2, 4};
++  case Intrinsic::amdgcn_permlane16_var:
++  case Intrinsic::amdgcn_permlanex16_var:
++    // <old> <src0> <src1> <fi> <bound_control>.
++    return PermlaneLaneUse{1, 2, 3};
++  case Intrinsic::amdgcn_permlane16_swap:
++  case Intrinsic::amdgcn_permlane32_swap:
++    // <vdst_old> <vsrc_old> <fi> <bound_control>: both inputs are read from
++    // the lanes being swapped with.
++    return PermlaneLaneUse{0, 2, 2};
++  default:
++    return std::nullopt;
++  }
++}
++} // namespace
++
++bool llvm::isReadFromInactiveLanes(const Instruction &I) {
++  SmallPtrSet<const Value *, 8> Visited;
++  SmallVector<const Value *, 8> Worklist;
++  Worklist.push_back(&I);
++  while (!Worklist.empty()) {
++    const Value *V = Worklist.pop_back_val();
++    if (!Visited.insert(V).second)
++      continue;
++    for (const Use &U : V->uses()) {
++      const User *Usr = U.getUser();
++      // A cast, a freeze or a single-input (LCSSA) phi forwards the value
++      // unchanged, so whatever computes it must still run for the lanes the
++      // intrinsic reads from.
++      const auto *Phi = dyn_cast<PHINode>(Usr);
++      if (isa<BitCastInst>(Usr) || isa<FreezeInst>(Usr) ||
++          (Phi && Phi->getNumIncomingValues() == 1)) {
++        Worklist.push_back(cast<Instruction>(Usr));
++        continue;
++      }
++      const auto *II = dyn_cast<IntrinsicInst>(Usr);
++      if (!II)
++        continue;
++      std::optional<PermlaneLaneUse> LaneUse =
++          getPermlaneLaneUse(II->getIntrinsicID());
++      if (!LaneUse || !II->isArgOperand(&U))
++        continue;
++      unsigned OpNo = U.getOperandNo();
++      if (OpNo < LaneUse->LaneOpBegin || OpNo >= LaneUse->LaneOpEnd)
++        continue;
++      // Anything but a constant false fetch-inactive flag can read lanes that
++      // are off where the intrinsic runs.
++      const auto *FI =
++          dyn_cast<ConstantInt>(II->getArgOperand(LaneUse->FetchInactiveOp));
++      if (!FI || !FI->isZero())
++        return true;
++    }
++  }
++  return false;
++}
++
+ bool llvm::wouldInstructionBeTriviallyDead(const Instruction *I,
+                                            const TargetLibraryInfo *TLI) {
+   if (I->isTerminator())
+diff --git a/llvm/test/CodeGen/AMDGPU/permlane16-fetch-inactive-sink.ll b/llvm/test/CodeGen/AMDGPU/permlane16-fetch-inactive-sink.ll
+index d1ac449e1..882fbed6b 100644
+--- a/llvm/test/CodeGen/AMDGPU/permlane16-fetch-inactive-sink.ll
++++ b/llvm/test/CodeGen/AMDGPU/permlane16-fetch-inactive-sink.ll
+@@ -93,3 +93,49 @@ end:
+   store i32 %r, ptr addrspace(1) %gy
+   ret void
+ }
++
++; A pure VALU source: MachineSink must leave it before the mask write.
++; CHECK-LABEL: valu_src:
++; CHECK: v_xad_u32
++; CHECK: s_and_saveexec
++; CHECK: v_permlane16_b32 {{.*}}op_sel:[1,0]
++define amdgpu_kernel void @valu_src(ptr addrspace(1) %y, i32 %n, i32 %k) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %v = xor i32 %l, %k
++  %v2 = add i32 %v, 17
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %v2, i32 -1985229329, i32 19088743, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  %i = zext i32 %l to i64
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
++
++; Without fetch-inactive, MachineSink may move it under the mask.
++; CHECK-LABEL: valu_src_no_fi:
++; CHECK: s_and_saveexec
++; CHECK: v_xad_u32
++; CHECK: v_permlane16_b32
++define amdgpu_kernel void @valu_src_no_fi(ptr addrspace(1) %y, i32 %n, i32 %k) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %v = xor i32 %l, %k
++  %v2 = add i32 %v, 17
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %v2, i32 -1985229329, i32 19088743, i1 false, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  %i = zext i32 %l to i64
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
+diff --git a/llvm/test/Transforms/InstCombine/AMDGPU/permlane-fetch-inactive-sink.ll b/llvm/test/Transforms/InstCombine/AMDGPU/permlane-fetch-inactive-sink.ll
+index cc600b7f0..6d35baf30 100644
+--- a/llvm/test/Transforms/InstCombine/AMDGPU/permlane-fetch-inactive-sink.ll
++++ b/llvm/test/Transforms/InstCombine/AMDGPU/permlane-fetch-inactive-sink.ll
+@@ -6,16 +6,18 @@
+ 
+ declare i32 @llvm.amdgcn.permlane16.i32(i32, i32, i32, i32, i1 immarg, i1 immarg)
+ declare i32 @llvm.amdgcn.permlanex16.i32(i32, i32, i32, i32, i1 immarg, i1 immarg)
++declare i32 @llvm.amdgcn.permlane16.var(i32, i32, i32, i1 immarg, i1 immarg)
+ declare i32 @llvm.amdgcn.workitem.id.x()
+ 
+ 
+ ; CHECK-LABEL: @fi_permlane16(
+ ; CHECK: entry:
+ ; CHECK: load i32
++; CHECK: mul i32
++; CHECK: add i32
+ ; CHECK: br i1
+ ; CHECK: then:
+-; CHECK-NOT: load i32
+-; CHECK: call i32 @llvm.amdgcn.permlane16.i32(
++; CHECK-NEXT: {{(tail )?}}call i32 @llvm.amdgcn.permlane16.i32(
+ define amdgpu_kernel void @fi_permlane16(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
+ entry:
+   %l = call i32 @llvm.amdgcn.workitem.id.x()
+@@ -40,10 +42,11 @@ end:
+ ; CHECK-LABEL: @fi_permlanex16(
+ ; CHECK: entry:
+ ; CHECK: load i32
++; CHECK: mul i32
++; CHECK: add i32
+ ; CHECK: br i1
+ ; CHECK: then:
+-; CHECK-NOT: load i32
+-; CHECK: call i32 @llvm.amdgcn.permlanex16.i32(
++; CHECK-NEXT: {{(tail )?}}call i32 @llvm.amdgcn.permlanex16.i32(
+ define amdgpu_kernel void @fi_permlanex16(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
+ entry:
+   %l = call i32 @llvm.amdgcn.workitem.id.x()
+@@ -93,3 +96,59 @@ end:
+   store i32 %r, ptr addrspace(1) %gy
+   ret void
+ }
++
++; CHECK-LABEL: @fi_through_bitcast(
++; CHECK: entry:
++; CHECK: load float
++; CHECK: fadd float
++; CHECK: br i1
++; CHECK: then:
++; CHECK-NOT: load float
++; CHECK: call i32 @llvm.amdgcn.permlane16.i32(
++define amdgpu_kernel void @fi_through_bitcast(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr float, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  %xv = load float, ptr addrspace(1) %gx
++  %v = fadd float %xv, 1.0
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %vb = bitcast float %v to i32
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %vb, i32 -1985229329, i32 19088743, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
++
++; CHECK-LABEL: @fi_var(
++; CHECK: entry:
++; CHECK: load i32
++; CHECK: br i1
++; CHECK: then:
++; CHECK-NOT: load i32
++; CHECK: call i32 @llvm.amdgcn.permlane16.var(
++define amdgpu_kernel void @fi_var(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr i32, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  %xv = load i32, ptr addrspace(1) %gx
++  %v3 = mul i32 %xv, 3
++  %v = add i32 %v3, 1
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %sel = and i32 %l, 15
++  %p = call i32 @llvm.amdgcn.permlane16.var(i32 %l, i32 %v, i32 %sel, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
+diff --git a/llvm/test/Transforms/LICM/amdgpu-permlane-fetch-inactive.ll b/llvm/test/Transforms/LICM/amdgpu-permlane-fetch-inactive.ll
+new file mode 100644
+index 000000000..6ddd39922
+--- /dev/null
++++ b/llvm/test/Transforms/LICM/amdgpu-permlane-fetch-inactive.ll
+@@ -0,0 +1,73 @@
++; RUN: opt -passes=licm -S < %s | FileCheck %s
++
++; A permlane with fetch-inactive in a loop exit reads its source from lanes
++; that left the loop elsewhere, so LICM must not sink the source into that
++; exit. With fetch-inactive off, sinking stays legal.
++
++declare i32 @llvm.amdgcn.permlane16.i32(i32, i32, i32, i32, i1 immarg, i1 immarg)
++declare i32 @llvm.amdgcn.workitem.id.x()
++
++
++; CHECK-LABEL: @licm_fi(
++; CHECK: loop:
++; CHECK: add i32 %xv, %iv
++; CHECK: exit_then:
++; CHECK-NOT: add i32
++; CHECK: call i32 @llvm.amdgcn.permlane16.i32(
++define amdgpu_kernel void @licm_fi(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %m, i1 %fi_dummy) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr i32, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  br label %loop
++loop:
++  %iv = phi i32 [ 0, %entry ], [ %iv1, %latch ]
++  %xv = load i32, ptr addrspace(1) %gx
++  %v = add i32 %xv, %iv
++  %stop = icmp eq i32 %iv, %l
++  br i1 %stop, label %exit_then, label %latch
++latch:
++  %iv1 = add i32 %iv, 1
++  %more = icmp slt i32 %iv1, %m
++  br i1 %more, label %loop, label %exit_else
++exit_then:
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %v, i32 -1985229329, i32 19088743, i1 true, i1 false)
++  store i32 %p, ptr addrspace(1) %gy
++  ret void
++exit_else:
++  store i32 0, ptr addrspace(1) %gy
++  ret void
++}
++
++; CHECK-LABEL: @licm_no_fi(
++; CHECK: loop:
++; CHECK-NOT: add i32 %xv
++; CHECK: exit_then:
++; CHECK: add i32 %xv.le
++; CHECK: call i32 @llvm.amdgcn.permlane16.i32(
++define amdgpu_kernel void @licm_no_fi(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %m) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr i32, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  br label %loop
++loop:
++  %iv = phi i32 [ 0, %entry ], [ %iv1, %latch ]
++  %xv = load i32, ptr addrspace(1) %gx
++  %v = add i32 %xv, %iv
++  %stop = icmp eq i32 %iv, %l
++  br i1 %stop, label %exit_then, label %latch
++latch:
++  %iv1 = add i32 %iv, 1
++  %more = icmp slt i32 %iv1, %m
++  br i1 %more, label %loop, label %exit_else
++exit_then:
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %v, i32 -1985229329, i32 19088743, i1 false, i1 false)
++  store i32 %p, ptr addrspace(1) %gy
++  ret void
++exit_else:
++  store i32 0, ptr addrspace(1) %gy
++  ret void
++}
+diff --git a/llvm/test/Transforms/Sink/amdgpu-permlane-fetch-inactive.ll b/llvm/test/Transforms/Sink/amdgpu-permlane-fetch-inactive.ll
+index a50ef288e..8742f1fe3 100644
+--- a/llvm/test/Transforms/Sink/amdgpu-permlane-fetch-inactive.ll
++++ b/llvm/test/Transforms/Sink/amdgpu-permlane-fetch-inactive.ll
+@@ -6,6 +6,7 @@
+ 
+ declare i32 @llvm.amdgcn.permlane16.i32(i32, i32, i32, i32, i1 immarg, i1 immarg)
+ declare i32 @llvm.amdgcn.permlanex16.i32(i32, i32, i32, i32, i1 immarg, i1 immarg)
++declare i32 @llvm.amdgcn.permlane16.var(i32, i32, i32, i1 immarg, i1 immarg)
+ declare i32 @llvm.amdgcn.workitem.id.x()
+ 
+ 
+@@ -96,3 +97,87 @@ end:
+   store i32 %r, ptr addrspace(1) %gy
+   ret void
+ }
++
++; The source reaches the permute through a no-op bitcast.
++; CHECK-LABEL: @fi_through_bitcast(
++; CHECK: entry:
++; CHECK: load float
++; CHECK: fadd float
++; CHECK: br i1
++; CHECK: then:
++; CHECK-NEXT: bitcast float
++; CHECK-NEXT: call i32 @llvm.amdgcn.permlane16.i32(
++define amdgpu_kernel void @fi_through_bitcast(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr float, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  %xv = load float, ptr addrspace(1) %gx
++  %v = fadd float %xv, 1.0
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %vb = bitcast float %v to i32
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %l, i32 %vb, i32 -1985229329, i32 19088743, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
++
++; CHECK-LABEL: @fi_var(
++; CHECK: entry:
++; CHECK: load i32
++; CHECK: mul i32
++; CHECK: add i32
++; CHECK: br i1
++; CHECK: then:
++; CHECK-NOT: load i32
++; CHECK: call i32 @llvm.amdgcn.permlane16.var(
++define amdgpu_kernel void @fi_var(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr i32, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  %xv = load i32, ptr addrspace(1) %gx
++  %v3 = mul i32 %xv, 3
++  %v = add i32 %v3, 1
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %sel = and i32 %l, 15
++  %p = call i32 @llvm.amdgcn.permlane16.var(i32 %l, i32 %v, i32 %sel, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
++
++; Only the old value (operand 0) comes from the load; active lanes read it,
++; so it may still sink.
++; CHECK-LABEL: @fi_old_operand_only(
++; CHECK: entry:
++; CHECK-NOT: load i32
++; CHECK: then:
++; CHECK: load i32
++define amdgpu_kernel void @fi_old_operand_only(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gx = getelementptr i32, ptr addrspace(1) %x, i64 %i
++  %gy = getelementptr i32, ptr addrspace(1) %y, i64 %i
++  %xv = load i32, ptr addrspace(1) %gx
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %p = call i32 @llvm.amdgcn.permlane16.i32(i32 %xv, i32 %l, i32 -1985229329, i32 19088743, i1 true, i1 false)
++  br label %end
++end:
++  %r = phi i32 [ %l, %entry ], [ %p, %then ]
++  store i32 %r, ptr addrspace(1) %gy
++  ret void
++}
+-- 
+2.56.1
+

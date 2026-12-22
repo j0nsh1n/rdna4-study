@@ -906,3 +906,43 @@ Answered since (leftovers C, 2026-11-17):
   check with its deliberate break (item 4).
 - Everything else (the shared header, `sched_launch`, `sched_place`, `sched_trace`, `sched_share`, the scripts and
   this file): the lead.
+
+## 2026-12-06: effective shader clock, power and throttling
+
+The [effclk.hip](../src/study/effclk.hip) probe compares each wave's `SHADER_CYCLES` count with the chip-wide 100 MHz
+REALTIME counter under whole-GPU loads. The reported clock is the GPU Observer's `gfxclk_mhz`, read from the SMU
+metrics. The effective clock is within 0.1 % of it in ten of twelve runs, and 0.3 % away in the two `Testing` FMA runs.
+MEASURED. `Testing` here means the profile as configured on 2026-12-06 (374 W cap; the older pages ran it at 317 W).
+
+| Load | `Testing`, effective MHz | `Default`, effective MHz | Conditions |
+|---|---:|---:|---|
+| INT8 WMMA | 3,077-3,092 | 3,169 | 374 W, PPT0; hotspot 106-108 C |
+| FP32 FMA | 3,162-3,170 | 3,226-3,229 | 374 W |
+| `s_sleep` | 3,420 | 3,572 | about 100 W |
+
+The two clocks agree within 0.3 % everywhere, so there is no clock stretching in these runs. MEASURED. INT8 throughput
+also tracks the effective clock: 381-384 TOPS on `Testing` against 392-393 on `Default`. That is 124 TOPS per GHz,
+94.6 % of the 131.07 TOPS-per-GHz peak used by the older page. MEASURED arithmetic.
+
+The older [scheduling-and-clocks.md](scheduling-and-clocks.md) item 5 and [round7.md](round7.md) clock-gap section
+compared the counter with 40 ms `pp_dpm_sclk` samples and also named `gpu_metrics current_gfxclk`. They found a 4.8 %
+gap on `Default`. That level omitting LACT's +150 MHz offset is consistent with the gap: 150 / 3,100 is about 4.8 %.
+INFERRED. The Observer's SMU clock includes the offset and matches the counter, so that explanation does not apply to
+the Observer. Different sampling, load or driver state could also explain the older gap; its cause remains open.
+
+Power per cycle differs by kernel. At the same 374 W cap, rocBLAS sgemm and hipBLASLt FP8 run at about 3.1 GHz, while
+the study's INT8 emulation GEMM runs at 2.55-2.69 GHz. The emulation GEMM reports about 830 mV, against about 1000 mV
+for the library kernels. MEASURED. Its lower clock is consistent with higher power per cycle holding it at the cap, not
+with clock stretching. INFERRED.
+
+INT8 WMMA at 374 W reached 106-108 C hotspot and a 112 C peak, above the older page's 110 C junction-critical limit and
+below its 115 C emergency limit. The older FP8 run was much cooler: 3,180 MHz at 317 W and 93 C. These are different
+loads and cap settings, not a controlled comparison. MEASURED.
+
+The observer recorded `TEMP_HOTSPOT` in 1,255 of 5,470 rows above 250 W, alongside PPT0 in most rows. This count covers
+the whole 26,914-row observer file and every job from 04:17 onward, not just the effclk runs. MEASURED from
+`runs/coissue-afk/observer/run-0425.csv`. The local `stock-oc` and `effclk` notes and logs are not published.
+
+Method: `effclk <0 = INT8 WMMA | 1 = FP32 FMA | 2 = s_sleep> [seconds] [--break]`, about 16 s per run. Effective MHz is
+`(cycles1 - cycles0) / ((realtime1 - realtime0) / 100)`, reported as a median over 256 blocks of eight waves. The logs
+retain the old `rt_vs_wall` FAIL lines; the later span-based verdict fix is in the tracked source. READ.

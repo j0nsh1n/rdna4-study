@@ -1,0 +1,55 @@
+# job: llama-perplexity -m m.gguf -f text.txt --chunks 50 --kl-divergence-base base.bin --kl-divergence
+0.00.509.003 I cmn          init: llama threadpool init, n_threads = 8
+0.00.563.764 I 
+0.00.563.807 I system_info: n_threads = 8 | dev
+0.00.566.013 I kl_divergence: computing over 50 chunks, n_ctx=512, batch_size=2048, n_seq=4
+0.01.051.400 I kl_divergence: 0.49 seconds per pass - ETA 0.10 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      13.0604 ±    2.4114      -0.00026 ±    0.00016       0.00000 ±    0.00000     0.033 ±  0.003 %    100.000 ±  0.000 %
+   2      12.1061 ±    1.4319      -0.00021 ±    0.00011       0.00000 ±    0.00000     0.041 ±  0.003 %    99.804 ±  0.196 %
+   3      11.1929 ±    1.0689      -0.00015 ±    0.00009       0.00000 ±    0.00000     0.050 ±  0.004 %    99.869 ±  0.131 %
+  49       9.5221 ±    0.2503       0.00028 ±    0.00011       0.00000 ±    0.00000     0.050 ±  0.002 %    99.896 ±  0.029 %
+  50       9.4623 ±    0.2458       0.00027 ±    0.00011       0.00000 ±    0.00000     0.050 ±  0.002 %    99.898 ±  0.028 %
+
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   9.462283 ±   0.245846
+Mean PPL(base)                :   9.459727 ±   0.245672
+Cor(ln(PPL(Q)), ln(PPL(base))): 100.00%
+Mean ln(PPL(Q)/PPL(base))     :   0.000270 ±   0.000105
+Mean PPL(Q)/PPL(base)         :   1.000270 ±   0.000105
+Mean PPL(Q)-PPL(base)         :   0.002556 ±   0.001006
+
+====== KL divergence statistics ======
+Mean    KLD:   0.000003 ±   0.000000
+Maximum KLD:   0.000405
+99.9%   KLD:   0.000074
+99.0%   KLD:   0.000045
+95.0%   KLD:   0.000028
+90.0%   KLD:   0.000020
+Median  KLD:   0.000001
+10.0%   KLD:  -0.000012
+ 5.0%   KLD:  -0.000018
+ 1.0%   KLD:  -0.000031
+ 0.1%   KLD:  -0.000047
+Minimum KLD:  -0.000058
+
+====== Token probability statistics ======
+Mean    Δp:  0.001 ± 0.000 %
+Maximum Δp:  1.327%
+99.9%   Δp:  0.314%
+99.0%   Δp:  0.162%
+95.0%   Δp:  0.074%
+90.0%   Δp:  0.042%
+75.0%   Δp:  0.007%
+Median  Δp:  0.000%
+25.0%   Δp: -0.005%
+10.0%   Δp: -0.037%
+ 5.0%   Δp: -0.071%
+ 1.0%   Δp: -0.154%
+ 0.1%   Δp: -0.274%
+Minimum Δp: -0.608%
+RMS Δp    :  0.050 ± 0.002 %
+Same top p: 99.898 ± 0.028 %
+
+# end exit 0

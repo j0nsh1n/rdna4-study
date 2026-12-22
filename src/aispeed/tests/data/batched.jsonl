@@ -1,0 +1,7 @@
+# job: llama-batched-bench -m m.gguf -npp 512 -ntg 128 -npl 1,2 --output-format jsonl
+
+llama_batched_bench: n_kv_max = 8192, n_batch = 512, n_ubatch = 512
+{"n_kv_max": 8192, "n_batch": 512, "n_ubatch": 512, "flash_attn": -1, "is_pp_shared": 0, "n_gpu_layers": 99, "n_threads": 8, "n_threads_batch": 8, "pp": 512, "tg": 128, "pl": 1, "n_kv": 640, "t_pp": 0.045000, "speed_pp": 11431.120000, "t_tg": 0.911000, "speed_tg": 140.510000, "t": 0.956000, "speed": 669.610000}
+{"n_kv_max": 8192, "n_batch": 512, "n_ubatch": 512, "flash_attn": -1, "is_pp_shared": 0, "n_gpu_layers": 99, "n_threads": 8, "n_threads_batch": 8, "pp": 512, "tg": 128, "pl": 2, "n_kv": 1280, "t_pp": 0.080000, "speed_pp": 12830.470000, "t_tg": 1.032000, "speed_tg": 248.160000, "t": 1.111000, "speed": 1151.700000}
+
+# end exit 0

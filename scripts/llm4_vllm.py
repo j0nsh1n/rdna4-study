@@ -32,6 +32,8 @@ def make_llm(a):
               max_num_seqs=a.max_seqs, max_num_batched_tokens=a.batched_tokens)
     if a.eager:
         kw["enforce_eager"] = True
+    if getattr(a, "kv_cache_dtype", None):
+        kw["kv_cache_dtype"] = a.kv_cache_dtype
     if a.cudagraph_mode or a.compilation_mode:
         from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
         cc_kw = {}

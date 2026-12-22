@@ -989,6 +989,10 @@ static int mode_listing(void) {
     mkcomp("gburst.spv", "gburst_l64", 64, 0);
     mkcomp("gdense.spv", "gdense_l32_w32", 32, 32);
     mkcomp("gdense.spv", "gdense_l1024_w32", 1024, 32);
+    // Round 14 A4 arm D's shader, only where it was built into the SPV folder (build/round14/spv).
+    char pk[sizeof g_spv + 32];
+    snprintf(pk, sizeof pk, "%s/gchain_poke.spv", g_spv);
+    if (access(pk, R_OK) == 0) mkcomp("gchain_poke.spv", "gchain_poke_l64", 64, 0);
     return 0;
 }
 

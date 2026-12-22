@@ -7,17 +7,22 @@
 //   dense   every dense gfx12 Wave32 form both cover: 6 FP32-accumulator float forms, FP16 and BF16 into 16-bit,
 //           IU8, IU4 (K=16), IU4 (K=32) with every sign and clamp setting; >= 1,000,000 outputs per form.
 //   sparse  SWMMAC: the 8 float forms and IU8, index_key 0 and 1, with valid 2:4 indices; plus random indices
-//           (invalid ones are "unspecified" in AMD's header) as a separate line.
+//           (invalid ones are "unspecified" in AMD's header) as a separate line. Then the two 4-bit forms (IU4 K=32
+//           key 0 and 1, IU4 K=64; mode_sparse4): every sign/clamp setting, valid and random index words.
+//   s4card DIR_OR_LOG  known-answer control for the 4-bit sparse forms: the card run's s4.log counts against both models
+//           on the card run's regenerated inputs (argument: path of its s4.log).
 //   special NaN, infinity, maximum and zero codes dropped into random problems (not a study generator), float forms
 //   edge    the six edge cases quoted in matrix-arithmetic.md (card values recorded in the repo's logs) and the
 //           45,056-product BF16 subnormal sweep.
 //   gpu DIR the card outputs recorded in the study's build/arith/explore (*.in + *.out), against both models.
 //   --break the study's model is changed on purpose (each product truncated toward zero instead of the run sums
 //           floored: Params.prod_each and prod_trunc; integer clamp only at the end; the other index_key for sparse): the harness must then report disagreements.
+//           For the 4-bit sparse forms: the other key (K=32) or the index halves swapped (K=64), as s4_rule's brk does.
 #include "gen_study.h"
 #include "rj_arith/rj_arith.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <dirent.h>
@@ -412,6 +417,7 @@ static void make_index(SProblem & q, std::mt19937_64 & rng, int kind) {
     }
 }
 
+static int mode_sparse4();
 static int mode_sparse() {
     long total_bad = 0;
     for (const Sparse & F : sparse_forms) {
@@ -474,6 +480,217 @@ static int mode_sparse() {
         total_bad += all.bad;
     }
     std::printf("SPARSE_TOTAL_DISAGREEMENTS_VALID %ld\n", total_bad);
+    return mode_sparse4();
+}
+
+// ------------------------------------------------------------------------------------------------ 4-bit sparse
+// The two 4-bit SWMMAC forms. The register images come from the study's s4_fill (left_mat.hip, the card run's own
+// generator) and are passed unchanged to both models: the study reads them with s4_model (its put_nib/get_nib
+// positions and s4_rule), AMD reads them through its own layout (sparse_layout.h). No layout is translated here.
+struct Sparse4 {
+    const char * name;
+    int kind, key;   // S4Kind (K_S32 or K_S64), index_key
+    Fn6 fn;
+};
+static const Sparse4 sparse4_forms[] = {
+    {"swmmac_iu4_k32 key 0", K_S32, 0, rj_arith_v_swmmac_i32_16x16x32_iu4_w32},
+    {"swmmac_iu4_k32 key 1", K_S32, 1, rj_arith_v_swmmac_i32_16x16x32_iu4_w32},
+    {"swmmac_iu4_k64", K_S64, 0, rj_arith_v_swmmac_i32_16x16x64_iu4_w32},
+};
+static const char * const set4_name[8] = {"uu", "sA", "sB", "sAB", "uu clamp", "sA clamp", "sB clamp", "sAB clamp"};
+
+// Every 4-bit field pair (first | second << 2) strictly increasing, in every nibble of every lane's index word.
+static void make_index4(Img & m, int w, std::mt19937_64 & rng) {
+    static const uint32_t inc[] = {0x4, 0x8, 0xc, 0x9, 0xd, 0xe};
+    for (int l = 0; l < 32; ++l) {
+        uint32_t x = 0;
+        for (int n = 0; n < 8; ++n) x |= inc[rng() % 6] << (4 * n);
+        m.i[(size_t) w * 32 + l] = x;
+    }
+}
+
+// The study's model with the break the card run's s4_rule(brk) describes: K=32 reads the other key's field half,
+// K=64 swaps the index halves (s4_rule's f ^ 8), through the same model_int.
+static uint32_t study4(const Sparse4 & F, int set, const Img & m, int w, int r, int c, bool brk) {
+    const bool clamp = set >= 4;
+    const int nst = s4_nstored(F.kind), cm = clamp ? 2 : 0, grp = nst / 2;
+    if (!brk || F.kind == K_S32) return s4_model(F.kind, F.key, set, m, w, r, c, cm, grp, brk ? F.key ^ 1 : F.key);
+    uint32_t a[32], b[32];
+    for (int j = 0; j < nst; ++j) {
+        a[j] = get_nib(m.a, m.na, w, r, j);
+        b[j] = get_nib(m.b, m.nb, w, c, s4_rule(F.kind, 0, j, m.i[(size_t) w * 32 + r], m.i[(size_t) w * 32 + r + 16], true));
+    }
+    return am::model_int(a, b, nst, 4, set_sa(set), set_sb(set), m.c[((size_t) w * 32 + cd_lane(r, c)) * 8 + (r & 7)], cm, grp);
+}
+
+static int amd_sparse4(const Sparse4 & F, int set, const Img & m, int w, uint32_t out[16][16]) {
+    Regs A, B, I, Dd;
+    // Registers the form does not use are poisoned. D cannot be: it is the accumulator input, so it carries C.
+    std::memset(&A, 0xEE, sizeof A);
+    std::memset(&B, 0xEE, sizeof B);
+    std::memset(&I, 0xEE, sizeof I);
+    for (int l = 0; l < 32; ++l) {
+        for (int k = 0; k < m.na; ++k) A.r[k][l] = m.a[((size_t) w * 32 + l) * m.na + k];
+        for (int k = 0; k < m.nb; ++k) B.r[k][l] = m.b[((size_t) w * 32 + l) * m.nb + k];
+        I.r[0][l] = m.i[(size_t) w * 32 + l];
+        for (int k = 0; k < 8; ++k) Dd.r[k][l] = m.c[((size_t) w * 32 + l) * 8 + k];
+    }
+    uint32_t *dp[8], *ap[8], *bp[8], *ip[8];
+    ptrs(Dd, 8, dp);
+    ptrs(A, 8, ap);
+    ptrs(B, 8, bp);
+    ptrs(I, 8, ip);
+    uint64_t iflags = (set & 1 ? RJ_ARITH_WMMA_SIGNED_A : 0) | (set & 2 ? RJ_ARITH_WMMA_SIGNED_B : 0) | (set & 4 ? RJ_ARITH_WMMA_CLAMP : 0) |
+                      (F.key ? RJ_ARITH_SWMMAC_INDEX_KEY_1 : 0);
+    const int rc = F.fn(g_cpu | SEM_EXACT, iflags, dp, ap, bp, ip);
+    if (rc == 0)
+        for (int r = 0; r < 16; ++r)
+            for (int c = 0; c < 16; ++c) out[r][c] = Dd.r[r & 7][cd_lane(r, c)];
+    return rc;
+}
+
+static int mode_sparse4() {
+    long total_valid = 0, amd_fail_total = 0;
+    for (const Sparse4 & F : sparse4_forms) {
+        Tally all;
+        for (int variant = 0; variant < 2; ++variant) {  // 0: valid indices; 1: random index words (invalid: AMD unspecified)
+            Tally vt;
+            const int nw = variant == 0 ? 500 : 130;  // per setting: 128,000 outputs valid (1,024,000 over 8), 33,280 random (266,240)
+            for (int set = 0; set < 8; ++set) {
+                std::mt19937_64 rng(9000 + F.kind * 64 + F.key * 16 + set + 100 * variant);
+                Img m;
+                m.init(nw, F.kind == K_S32 ? 1 : 2, F.kind == K_S32 ? 2 : 4, 8);
+                for (int w = 0; w < nw; ++w) {
+                    s4_fill(m, F.kind, w, w % 3, rng);
+                    if (variant == 0) make_index4(m, w, rng);
+                }
+                std::vector<Tally> part(8);
+                par_for((size_t) nw, [&](size_t w, int t) {
+                    Tally & ta = part[t];
+                    uint32_t out[16][16];
+                    if (amd_sparse4(F, set, m, (int) w, out) != 0) {
+                        ++ta.rc_fail;
+                        return;
+                    }
+                    for (int r = 0; r < 16; ++r)
+                        for (int c = 0; c < 16; ++c) {
+                            const uint32_t want = study4(F, set, m, (int) w, r, c, g_brk);
+                            ++ta.n;
+                            if (want != out[r][c]) {
+                                ++ta.bad;
+                                const int nst = s4_nstored(F.kind), nsl = s4_nslots(F.kind);
+                                uint32_t a[32], b[64];
+                                for (int j = 0; j < nst; ++j) a[j] = get_nib(m.a, m.na, (int) w, r, j);
+                                for (int p = 0; p < nsl; ++p) b[p] = get_nib(m.b, m.nb, (int) w, c, p);
+                                Miss ms{std::string(variant ? "random-index " : "valid-index ") + set4_name[set] + " key" + std::to_string(F.key),
+                                        (long) w, r, c, want, out[r][c], ""};
+                                ms.inputs = "A(stored, natural order) " + hexs(a, nst, 4) + "| B(slots, natural order) " + hexs(b, nsl, 4) +
+                                            "| C " + hexs(&m.c[((size_t) w * 32 + cd_lane(r, c)) * 8 + (r & 7)], 1, 32) +
+                                            "| idx lanes r,r+16 " + hexs(&m.i[(size_t) w * 32 + r], 1, 32) + hexs(&m.i[(size_t) w * 32 + r + 16], 1, 32) +
+                                            "| study = s4_model" + (g_brk ? " with the break" : "");
+                                keep(ta, std::move(ms));
+                            }
+                        }
+                });
+                Tally st;
+                for (auto & x : part) merge(st, x);
+                report(F.name, std::string(variant ? "random indices, " : "valid indices, ") + set4_name[set], st);
+                merge(vt, st);
+            }
+            report(F.name, variant ? "TOTAL random indices (AMD unspecified)" : "TOTAL valid indices", vt);
+            print_first(F.name, vt);
+            amd_fail_total += vt.rc_fail;
+            if (variant == 0) {
+                merge(all, vt);
+                total_valid += vt.bad;
+            }
+        }
+    }
+    std::printf("SPARSE4_TOTAL_DISAGREEMENTS_VALID %ld\n", total_valid);
+    // Disagreements are results; AMD's function failing on a call is a tool failure, and the count above would then
+    // cover fewer outputs than it claims.
+    if (amd_fail_total > 0) {
+        std::printf("SPARSE4_AMD_CALL_FAILURES %ld\n", amd_fail_total);
+        return 1;
+    }
+    return 0;
+}
+
+// Known-answer control. The card run's raw inputs and outputs were not kept (only its s4.log summary), but its
+// inputs are a pure function of the seed (5000 + kind * 64 + key * 16 + setting), n = 500000 and s4_fill, so they are
+// regenerated here with the study's own s4_fill. The card's recorded counts (outputs at a 32-bit limit, and the three
+// control counts) are then recomputed from AMD's outputs and from the study's model and compared with the log's.
+// This checks the counts, not the individual outputs: a different set of outputs with the same counts would pass.
+static int mode_s4card(const char * logpath) {
+    std::string log;
+    if (FILE * f = std::fopen(logpath, "r")) {
+        char buf[4096];
+        while (std::fgets(buf, sizeof buf, f)) log += buf;
+        std::fclose(f);
+    } else {
+        std::printf("cannot read %s\n", logpath);
+        return 2;
+    }
+    const int nw = (500000 + 255) / 256;
+    long rows = 0, rows_ok_amd = 0, rows_ok_study = 0;
+    std::atomic<long> amd_fail{0}, unparsed{0};
+    for (const Sparse4 & F : sparse4_forms) {
+        for (int set = 0; set < 8; ++set) {
+            char head[160];
+            std::snprintf(head, sizeof head, "RESULT s4 %-22s %-9s elements", F.name, set4_name[set]);
+            const char * ln = std::strstr(log.c_str(), head);
+            long c_lim = -1, c_end = -1, c_grp = -1, c_key = -1;
+            if (ln) {
+                const char * q = std::strstr(ln, "outputs_at_a_32bit_limit");
+                if (q) std::sscanf(q, "outputs_at_a_32bit_limit %ld | controls: saturated once at the end %ld, saturated per quarter %ld, other index half %ld",
+                                   &c_lim, &c_end, &c_grp, &c_key);
+            }
+            std::mt19937_64 rng(5000 + F.kind * 64 + F.key * 16 + set);
+            Img m;
+            m.init(nw, F.kind == K_S32 ? 1 : 2, F.kind == K_S32 ? 2 : 4, 8);
+            for (int w = 0; w < nw; ++w) s4_fill(m, F.kind, w, w % 3, rng);
+            const bool clamp = set >= 4;
+            const int grp = s4_nstored(F.kind) / 2, cm = clamp ? 2 : 0;
+            // [0] AMD as "got", [1] the study's model as "got"
+            std::vector<std::array<long, 8>> part(8);
+            for (auto & x : part) x.fill(0);
+            par_for((size_t) nw, [&](size_t w, int t) {
+                uint32_t out[16][16];
+                const bool ok = amd_sparse4(F, set, m, (int) w, out) == 0;
+                if (!ok) ++amd_fail;
+                for (int r = 0; r < 16; ++r)
+                    for (int c = 0; c < 16; ++c) {
+                        const uint32_t sm = study4(F, set, m, (int) w, r, c, false);
+                        const uint32_t got[2] = {ok ? out[r][c] : 0, sm};
+                        for (int g = 0; g < 2; ++g) {
+                            part[t][4 * g + 0] += got[g] == 0x7FFFFFFFu || got[g] == 0x80000000u;
+                            part[t][4 * g + 1] += clamp && got[g] != s4_model(F.kind, F.key, set, m, (int) w, r, c, 1, grp, F.key);
+                            part[t][4 * g + 2] += clamp && got[g] != s4_model(F.kind, F.key, set, m, (int) w, r, c, 2, grp / 2, F.key);
+                            part[t][4 * g + 3] += got[g] != study4(F, set, m, (int) w, r, c, true);
+                        }
+                    }
+            });
+            long v[8] = {0};
+            for (auto & x : part)
+                for (int k = 0; k < 8; ++k) v[k] += x[k];
+            if (!ln || c_key < 0) ++unparsed;
+            const bool ok_amd = ln && v[0] == c_lim && v[1] == c_end && v[2] == c_grp && v[3] == c_key;
+            const bool ok_st = ln && v[4] == c_lim && v[5] == c_end && v[6] == c_grp && v[7] == c_key;
+            std::printf("RESULT s4card %-22s %-9s card log: limit %ld end %ld quarter %ld otherhalf %ld | AMD: %ld %ld %ld %ld %s | study: %ld %ld %ld %ld %s\n",
+                        F.name, set4_name[set], c_lim, c_end, c_grp, c_key, v[0], v[1], v[2], v[3], ok_amd ? "MATCH" : "DIFFER", v[4], v[5], v[6], v[7],
+                        ok_st ? "MATCH" : "DIFFER");
+            ++rows;
+            rows_ok_amd += ok_amd;
+            rows_ok_study += ok_st;
+        }
+    }
+    std::printf("S4CARD_ROWS %ld AMD_MATCH %ld STUDY_MATCH %ld\n", rows, rows_ok_amd, rows_ok_study);
+    // A MATCH or DIFFER is a result. AMD's function failing, or a card-log row that could not be read, is a tool
+    // failure: the row's counts are then not a comparison at all.
+    if (amd_fail > 0 || unparsed > 0 || rows == 0) {
+        std::printf("S4CARD_TOOL_FAILURES amd_calls %ld unread_log_rows %ld rows %ld\n", amd_fail.load(), unparsed.load(), rows);
+        return 1;
+    }
     return 0;
 }
 
@@ -602,6 +819,7 @@ int main(int argc, char ** argv) {
     if (m == "sparse") return mode_sparse();
     if (m == "special") return mode_special();
     if (m == "edge") return mode_edge();
+    if (m == "s4card" && argc >= 3) return mode_s4card(argv[2]);
     if (m == "gpu" && argc >= 3) return mode_gpu(argv[2]);
     return 2;
 }

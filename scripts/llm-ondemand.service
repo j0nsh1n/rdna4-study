@@ -1,0 +1,21 @@
+[Unit]
+Description=On-demand local LLM server (OpenAI API on 127.0.0.1:11435)
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# Replace /path/to/rdna4-study with the absolute path of this checkout. The launcher reads local.env in that
+# checkout: set LLM_QWEN4_MODEL and LLM_QWEN4_SHARD2 there, or LLM_MODEL for the Llama route (local.env.example).
+# It also needs the proxy and llama-server builds its first lines name. The study ran the launcher directly;
+# this unit was installed but never started.
+ExecStart=/path/to/rdna4-study/scripts/llm-serve.sh
+# The backend runs in its own process group; the cgroup kill is what takes it down with the proxy.
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+# The proxy removes its pid file itself; this also covers a proxy killed outright.
+ExecStopPost=-/usr/bin/rm -f %t/llm-ondemand.pid
+
+[Install]
+WantedBy=default.target

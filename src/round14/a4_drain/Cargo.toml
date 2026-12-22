@@ -1,0 +1,8 @@
+[package]
+name = "a4_drain"
+version = "0.1.0"
+edition = "2021"
+description = "Round 14 A4-p2 analysis: the late group of vkgame chain lists"
+publish = false
+
+[dependencies]

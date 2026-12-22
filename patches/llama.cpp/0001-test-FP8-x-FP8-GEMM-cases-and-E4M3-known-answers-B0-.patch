@@ -1,0 +1,345 @@
+From 24ec6af7d3065a81d4896fa0c2a342c0a4ed6518 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:10:00 -0800
+Subject: [PATCH 1/6] test: FP8 x FP8 GEMM cases and E4M3 known answers (B0-3)
+
+Written blind; ggml_cpy node now expanded into the graph, and the comments cleaned.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ tests/CMakeLists.txt            |   1 +
+ tests/test-backend-ops.cpp      |  14 ++
+ tests/test-fp8-known-answer.cpp | 276 ++++++++++++++++++++++++++++++++
+ 3 files changed, 291 insertions(+)
+ create mode 100644 tests/test-fp8-known-answer.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 36e48a0f2..33be67d6d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -365,6 +365,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+ endif()
+ 
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
++llama_build(test-fp8-known-answer.cpp LINK ggml Threads::Threads)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 44e54fabf..ca0e259d6 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11939,6 +11939,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
+ 
++    // FP8 x FP8 GEMM paths need more than 8 columns and sizes divisible by 16
++    for (int n : {9, 16, 128, 512}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 256, n, 256, {1, 1}, {1, 1}));
++    }
++    // one batched case per stride branch
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 64, 32, 128, {4, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 64, 32, 128, {1, 1}, {4, 1}));
++
+     // testing very large N
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
+ 
+@@ -13249,6 +13257,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 31, 257,
+         false, 1, 1, false, false, false, true, {1, 1}));
+ 
++    // MUL_MAT fused with the per-tensor weight scale, more than 8 columns
++    for (int n_tok : {9, 16, 129, 512}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, n_tok, 256, 256,
++            false, 1, 1, false, false, false, true, {1, 1}));
++    }
++
+     for (ggml_type type : base_types) {
+         for (bool with_gate : {false, true}) {
+             for (bool use_id : {false, true}) {
+diff --git a/tests/test-fp8-known-answer.cpp b/tests/test-fp8-known-answer.cpp
+new file mode 100644
+index 000000000..cad52c1c2
+--- /dev/null
++++ b/tests/test-fp8-known-answer.cpp
+@@ -0,0 +1,276 @@
++// Known answers for the device FP8 E4M3 encoder and the FP8 x FP8 GEMM route, where a CPU comparison is too loose.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static void fail_msg(const char * part, const char * msg) {
++    fprintf(stderr, "%s: %s\n", part, msg);
++}
++
++static bool env_is_b0_route() {
++    const char * v = std::getenv("GGML_HIP_FP8_ROUTE");
++    if (v == nullptr) {
++        return false;
++    }
++    std::string s(v);
++    for (char & c : s) {
++        c = (char) std::tolower((unsigned char) c);
++    }
++    return s == "b0";
++}
++
++int main(void) {
++    ggml_backend_load_all();
++
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (dev == nullptr) {
++        fprintf(stderr, "no GPU device found\n");
++        return 1;
++    }
++
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) {
++        fprintf(stderr, "failed to init backend\n");
++        return 1;
++    }
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 64 + ggml_graph_overhead(),
++        /*.mem_base   =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        fprintf(stderr, "failed to init ggml context\n");
++        ggml_backend_free(backend);
++        return 1;
++    }
++
++    bool all_ok = true;
++
++    // Part A: F32 to E4M3 encoder (always runs)
++    {
++        const int n = 32;
++        ggml_tensor * t_f32 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++        ggml_tensor * t_f8  = ggml_new_tensor_1d(ctx, GGML_TYPE_F8_E4M3, n);
++        ggml_set_name(t_f32, "t_f32");
++        ggml_set_name(t_f8, "t_f8");
++
++        std::vector<float> src(n, 0.0f);
++        src[0]  = 448.0f;
++        src[1]  = 449.0f;
++        src[2]  = 464.0f;
++        src[3]  = 464.1f;
++        src[4]  = INFINITY;
++        src[5]  = -INFINITY;
++        src[6]  = NAN;
++        src[7]  = -NAN;
++        src[8]  = -0.0f;
++        src[9]  = +0.0f;
++        src[10] = -448.0f;
++        src[11] = -449.0f;
++        src[12] = 431.0f;
++        src[13] = 432.0f;
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx, t_f32, t_f8));
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        if (buf == nullptr) {
++            fprintf(stderr, "PartA: failed to allocate tensors\n");
++            all_ok = false;
++        } else {
++            ggml_backend_tensor_set(t_f32, src.data(), 0, n * sizeof(float));
++
++            ggml_status st = ggml_backend_graph_compute(backend, gf);
++            if (st != GGML_STATUS_SUCCESS) {
++                fprintf(stderr, "PartA: graph compute failed (%d)\n", (int) st);
++                all_ok = false;
++            } else {
++                std::vector<uint8_t> got(n, 0);
++                ggml_backend_tensor_get(t_f8, got.data(), 0, n * sizeof(uint8_t));
++
++                // expected bytes follow from the format: 448 (0x7E) is the largest finite value, 416 (0x7D) the next one
++                const struct {
++                    int idx;
++                    uint8_t expected;
++                    uint8_t also; // NaN may keep either sign
++                    const char * note;
++                } checks[] = {
++                    {0,  0x7E, 0x7E, "448.0f"},
++                    {1,  0x7E, 0x7E, "449.0f"},
++                    {2,  0x7E, 0x7E, "464.0f"},
++                    {3,  0x7E, 0x7E, "464.1f"},
++                    {4,  0x7E, 0x7E, "+INFINITY"},
++                    {5,  0xFE, 0xFE, "-INFINITY"},
++                    {6,  0x7F, 0xFF, "positive NaN"},
++                    {7,  0x7F, 0xFF, "NaN with sign bit set"},
++                    {8,  0x80, 0x80, "-0.0f"},
++                    {9,  0x00, 0x00, "+0.0f"},
++                    {10, 0xFE, 0xFE, "-448.0f"},
++                    {11, 0xFE, 0xFE, "-449.0f"},
++                    {12, 0x7D, 0x7D, "431.0f"},
++                    {13, 0x7E, 0x7E, "432.0f"},
++                };
++                for (const auto & c : checks) {
++                    const uint8_t b = got[c.idx];
++                    if (b != c.expected && b != c.also) {
++                        all_ok = false;
++                        fprintf(stderr, "PartA: idx=%d input=%s got=0x%02X\n", c.idx, c.note, (unsigned) b);
++                    }
++                }
++                for (int i = 14; i < n; ++i) {
++                    if (got[i] != 0x00) {
++                        all_ok = false;
++                        fprintf(stderr, "PartA: idx=%d expected 0x00 got=0x%02X\n", i, (unsigned) got[i]);
++                    }
++                }
++            }
++            ggml_backend_buffer_free(buf);
++        }
++    }
++
++    // Part B
++    if (!env_is_b0_route()) {
++        printf("SKIP\n");
++    } else {
++        ggml_free(ctx);
++        ctx = ggml_init(params);
++        if (ctx == nullptr) {
++            fprintf(stderr, "PartB: failed to init ggml context\n");
++            all_ok = false;
++        } else {
++            // 16 columns: the FP8 x FP8 GEMM path only takes more than 8
++            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, 16);
++            ggml_set_name(a, "a");
++            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 16);
++            ggml_set_name(b, "b");
++
++            ggml_tensor * out = ggml_mul_mat(ctx, a, b);
++            ggml_set_name(out, "out");
++
++            ggml_cgraph * gf = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, out);
++
++            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++            if (buf == nullptr) {
++                fprintf(stderr, "PartB: failed to allocate tensors\n");
++                all_ok = false;
++            } else {
++                // identity matrix: 1.0 is byte 0x38
++                std::vector<uint8_t> a_data(16 * 16, 0x00);
++                for (int i = 0; i < 16; ++i) {
++                    a_data[i * 16 + i] = 0x38;
++                }
++                ggml_backend_tensor_set(a, a_data.data(), 0, a_data.size() * sizeof(uint8_t));
++
++                std::vector<float> b_data(16 * 16, 0.0f);
++                // column 0 has amax 448, so the activation scale is exactly 1 and finite values come back unchanged
++                auto bidx = [](int k, int ncol) { return k + 16 * ncol; };
++                {
++                    int nc = 0;
++                    b_data[bidx(0,nc)] = 448.0f;
++                    b_data[bidx(1,nc)] = -448.0f;
++                    b_data[bidx(2,nc)] = 1.0f;
++                    b_data[bidx(3,nc)] = -1.0f;
++                    b_data[bidx(4,nc)] = 0.5f;
++                    b_data[bidx(5,nc)] = -0.5f;
++                    b_data[bidx(6,nc)] = 2.0f;
++                    b_data[bidx(7,nc)] = -2.0f;
++                }
++                {
++                    int nc = 1;
++                    b_data[bidx(0,nc)] = INFINITY;
++                    b_data[bidx(1,nc)] = -INFINITY;
++                }
++                {
++                    int nc = 2;
++                    b_data[bidx(3,nc)] = NAN;
++                }
++                ggml_backend_tensor_set(b, b_data.data(), 0, b_data.size() * sizeof(float));
++
++                ggml_status st = ggml_backend_graph_compute(backend, gf);
++                if (st != GGML_STATUS_SUCCESS) {
++                    fprintf(stderr, "PartB: graph compute failed (%d)\n", (int) st);
++                    all_ok = false;
++                } else {
++                    // out is {M, N}; with the identity as src0 it must reproduce src1, element for element
++                    std::vector<float> out_data(16 * 16, 0.0f);
++                    ggml_backend_tensor_get(out, out_data.data(), 0, out_data.size() * sizeof(float));
++
++                    {
++                        int nc = 0;
++                        float expc[8] = {448.0f, -448.0f, 1.0f, -1.0f, 0.5f, -0.5f, 2.0f, -2.0f};
++                        for (int k = 0; k < 8; ++k) {
++                            float gotv = out_data[k + 16 * nc];
++                            float expv = expc[k];
++                            if (gotv != expv) {
++                                all_ok = false;
++                                fprintf(stderr, "PartB col0 k=%d got=%f exp=%f\n", k, gotv, expv);
++                            }
++                        }
++                        for (int k = 8; k < 16; ++k) {
++                            float gotv = out_data[k + 16 * nc];
++                            if (gotv != 0.0f) {
++                                all_ok = false;
++                                fprintf(stderr, "PartB col0 k=%d got=%f exp=0\n", k, gotv);
++                            }
++                        }
++                    }
++                    {
++                        int nc = 1;
++                        for (int k = 0; k < 16; ++k) {
++                            float gotv = out_data[k + 16 * nc];
++                            if (k == 0) {
++                                if (gotv != 448.0f) { all_ok = false; fprintf(stderr, "PartB col1 k=0 got=%f exp=448\n", gotv); }
++                            } else if (k == 1) {
++                                if (gotv != -448.0f) { all_ok = false; fprintf(stderr, "PartB col1 k=1 got=%f exp=-448\n", gotv); }
++                            } else {
++                                if (gotv != 0.0f) { all_ok = false; fprintf(stderr, "PartB col1 k=%d got=%f exp=0\n", k, gotv); }
++                            }
++                        }
++                    }
++                    {
++                        int nc = 2;
++                        for (int k = 0; k < 16; ++k) {
++                            float gotv = out_data[k + 16 * nc];
++                            if (!std::isnan(gotv)) {
++                                all_ok = false;
++                                fprintf(stderr, "PartB col2 k=%d got=%f exp=NaN\n", k, gotv);
++                            }
++                        }
++                    }
++                    for (int nc = 3; nc < 16; ++nc) {
++                        for (int k = 0; k < 16; ++k) {
++                            float gotv = out_data[k + 16 * nc];
++                            if (gotv != 0.0f) {
++                                all_ok = false;
++                                fprintf(stderr, "PartB col%d k=%d got=%f exp=0\n", nc, k, gotv);
++                            }
++                        }
++                    }
++                }
++                ggml_backend_buffer_free(buf);
++            }
++        }
++    }
++
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++
++    if (!all_ok) {
++        return 1;
++    }
++    return 0;
++}
+\ No newline at end of file
+-- 
+2.56.1
+

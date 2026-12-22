@@ -152,9 +152,14 @@ static int run_condition(const char *specstr) {
         return 1;
     }
     Buf rec = mkbuf(nrec_all * 16, 0), chk = mkbuf((size_t)gmax * p.local * 4, 0), err = mkbuf((size_t)reps * 4 + 64, 0);
+    // Binding 3: a buffer as large as the check buffer that only the poke shader (Round 14 A4 arm D) reads inside its
+    // spin loop, so that its loads leave the check buffer's descriptor where gchain.comp has it. Other shaders do not
+    // declare binding 3.
+    Buf pk = mkbuf((size_t)gmax * p.local * 4, 0);
     fill_zero(&rec);
     fill_zero(&err);
-    VkDescriptorSet ds = mkset(&rec, &chk, &err, NULL);
+    fill_zero(&pk);
+    VkDescriptorSet ds = mkset(&rec, &chk, &err, &pk);
     const uint32_t qper = 2 * n + 2;
     VkQueryPool qp = mkqp((uint32_t)reps * qper);
     VkEvent *ev = calloc(n, sizeof *ev);
@@ -529,7 +534,7 @@ static int run_condition(const char *specstr) {
         for (int k = 0; k < n; k++) vkDestroyEvent(g_dev, ev[k], NULL);
     vkDestroyQueryPool(g_dev, qp, NULL);
     vkFreeDescriptorSets(g_dev, g_dpool, 1, &ds);
-    rmbuf(&rec), rmbuf(&chk), rmbuf(&err);
+    rmbuf(&rec), rmbuf(&chk), rmbuf(&err), rmbuf(&pk);
     free(cbs), free(ev), free(tsub), free(tdone), free(R), free(E), free(top), free(bot), free(l0), free(l1);
     free(fs), free(ls), free(fe), free(le), free(clk), free(dc), free(nst), free(dur), free(ramp), free(drain);
     free(gap), free(tsd), free(tsg), free(lau), free(tail), free(per), free(tot_rt), free(wall), free(s2s), free(s2top);

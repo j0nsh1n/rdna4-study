@@ -1,0 +1,85 @@
+From b47347011460a64f6ec73398bb7c47a43a2cbbd3 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:45:55 -0800
+Subject: [PATCH 10/11] [AMDGPU] Ignore divergent branches in unreachable
+ blocks for the WMMA warning
+
+A divergent branch in a block that never runs makes nothing divergent.
+Test: wmma-divergent-cf-warning-unreachable.ll (opt; a reachable control
+still warns).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Target/AMDGPU/SIAnnotateControlFlow.cpp   |  2 +-
+ .../wmma-divergent-cf-warning-unreachable.ll  | 46 +++++++++++++++++++
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning-unreachable.ll
+
+diff --git a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+index cf86d6f97..f141a0513 100644
+--- a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
++++ b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+@@ -171,7 +171,7 @@ void SIAnnotateControlFlow::warnWMMAUnderDivergentBranch() {
+ 
+   for (BasicBlock &X : *F) {
+     auto *Term = dyn_cast<CondBrInst>(X.getTerminator());
+-    if (Term && !isUniform(Term))
++    if (Term && !isUniform(Term) && DT->isReachableFromEntry(&X))
+       MarkControlDependents(&X);
+   }
+   // A branch inside a divergent region, even a uniform one, runs only for the
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning-unreachable.ll b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning-unreachable.ll
+new file mode 100644
+index 000000000..e8ca33d8e
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning-unreachable.ll
+@@ -0,0 +1,46 @@
++; RUN: opt -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1201 -passes=si-annotate-control-flow -disable-output %s 2>&1 | FileCheck %s --implicit-check-not=WMMA/SWMMAC
++
++; A divergent branch in a block that never runs makes nothing divergent.
++; The reachable divergent branch below still warns.
++
++; CHECK: warning: {{.*}} in function reachable_div {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++
++declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
++declare i32 @llvm.amdgcn.workitem.id.x()
++
++define amdgpu_kernel void @unreach_false_pos(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  br label %work
++work:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  ret void
++dead:
++  %dl = call i32 @llvm.amdgcn.workitem.id.x()
++  %div = icmp slt i32 %dl, %n
++  br i1 %div, label %work, label %dead_exit
++dead_exit:
++  ret void
++}
++
++define amdgpu_kernel void @reachable_div(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %div = icmp slt i32 %l, %n
++  br i1 %div, label %work, label %exit
++work:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %exit
++exit:
++  ret void
++}
+-- 
+2.56.1
+

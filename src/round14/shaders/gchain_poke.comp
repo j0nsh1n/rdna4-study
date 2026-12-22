@@ -1,0 +1,59 @@
+#version 450
+// Round 14 A4-p2 arm D: src/vk/shaders/gchain.comp with one change. While a wave spins, it issues a load of one word
+// of a separate poke buffer (binding 3, as large as the check buffer and never written) every POKE cycles (10 us at
+// 1.8 GHz, 5.6 us at 3.2 GHz). How far those loads travel was not measured: the buffer is small and never written, so
+// after the first touch they may be served from a cache close to the core. It does not read the check buffer: reading
+// it inside the loop added a load of its descriptor there, beside group 0's post-spin load of it (review round 1);
+// that post-spin load and the store after it are the late group's extra work. Everything else is gchain.comp's.
+#include "gcommon.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Rec { uvec4 rec[]; };
+layout(set = 0, binding = 1) buffer Chk { uint chk[]; };
+layout(set = 0, binding = 2) buffer Err { uint err[]; };
+layout(set = 0, binding = 3) readonly buffer Pk { uint pk[]; };
+layout(push_constant) uniform PC {
+    uint k;
+    uint spin;
+    uint stride;
+    uint rec_base;
+    uint check;
+    uint words;
+    uint rep;
+} pc;
+const uint64_t POKE = 18000ul;
+void main() {
+    bool st = pc.stride != 0u && (gl_WorkGroupID.x % pc.stride) == 0u && gl_SubgroupID == 0u;
+    uint64_t r0 = 0ul, c0 = 0ul;
+    if (st) {
+        r0 = clockRealtimeEXT();
+        c0 = clockARB();
+    }
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.check != 0u) {
+        uint v = chk[(i + pc.words / 2u + 37u) % pc.words];
+        if (v != pc.k - 1u) atomicAdd(err[pc.rep], 1u);
+    }
+    // The loads' sum feeds the same impossible-store guard as the turn count, so the compiler keeps them.
+    uint turns = 0u, poked = 0u;
+    if (pc.spin != 0u) {
+        uint64_t s = clockARB(), last = s;
+        uint64_t now = s;
+        while (now - s < uint64_t(pc.spin)) {
+            turns++;
+            if (now - last >= POKE) {
+                poked += pk[(i * 7u + turns) % max(pc.words, 1u)];
+                last = now;
+            }
+            now = clockARB();
+        }
+    }
+    if (turns == 0xFFFFFFFFu || poked == 0xFFFFFFFFu) err[pc.rep + 1u] = turns + poked;
+    if (pc.check != 0u) chk[i] = pc.k;
+    else if (i == 0u) chk[0] = pc.k;
+    if (st) {
+        uint64_t c1 = clockARB();
+        uint64_t r1 = clockRealtimeEXT();
+        if (subgroupElect())
+            rec[pc.rec_base + gl_WorkGroupID.x / pc.stride] = uvec4(uint(r0), uint(r0 >> 32), uint(r1 - r0), uint(c1 - c0));
+    }
+}

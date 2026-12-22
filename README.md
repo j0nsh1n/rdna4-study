@@ -13,11 +13,16 @@ Wall-clock rates describe this card in the named configuration, not a stock card
 | FP16 and BF16 WMMA | 16 cycles per instruction; about 211 TFLOPS with register-only dense operands. | Stock `Testing`, 317 W cap, 1258 MHz memory: [matrix-timing.md](measurements/matrix-timing.md). |
 | FP8, BF8, and 8-bit integer WMMA | 8 cycles per instruction; about 420 TFLOPS or TOPS with register-only dense operands. | Stock `Testing`, 317 W cap, 1258 MHz memory: [matrix-timing.md](measurements/matrix-timing.md). |
 | Sparse SWMMAC | Twice the dense work in the same time; 422 TFLOPS for sparse FP16, 842 for sparse FP8, and 839 TOPS for sparse 8-bit integer work, dense-equivalent. | Stock `Testing`, 317 W cap: [matrix-timing.md](measurements/matrix-timing.md). |
+| Matrix and vector issue on one SIMD | Matrix and VALU times add; another wave's scalar, LDS, and global loads can proceed. | Overclocked `Default`: [matrix-vector-issue.md](measurements/matrix-vector-issue.md). |
+| Expert scheduling mode | In a probe, mode 2 lets loads pass a wave's WMMAs, but compiler waits prevented a gain in the tested GEMMs. | Overclocked `Default`: [matrix-vector-issue.md](measurements/matrix-vector-issue.md). |
+| FP64 emulation with INT8 WMMA | At `4096^3`, 16 moduli: 16.96 ms, 9.10x the same run's rocBLAS dgemm (154.4 ms); 3.33x at K = 256, but less accurate on skew48. FP32 loses to sgemm. | Overclocked `Default`: [fp64-emulation.md](measurements/fp64-emulation.md). |
 | L0, L2, MALL, and GDDR6 latency | L0 81 cycles; L2 230 to 255; MALL 360 to 390 in page order and 420 to 500 random; GDDR6 485 to 545, or 700 to 820 random after a long walk. | Original hierarchy at 1258 MHz: [memory-system.md](measurements/memory-system.md). Later pinned-clock scaling: [kimi-followups.md](measurements/kimi-followups.md). |
+| Infinity Cache reads with the memory clock at 96 MHz | A 32 MiB random chase took 130.6 and 138.4 ns, against 345.07 ns in an earlier run pinned at 456 MHz. The cause of the gap is open. | Overclocked card, `auto`, unpinned: [round14-a1-ladder.md](measurements/round14-a1-ladder.md). |
 | GDDR6 bandwidth at 1258 versus 1408 MHz | Read 633 versus 700.3 GB/s, write 581 versus 638.7, copy 547 versus 608.9. The original 1258 MHz bus limit was 640 to 644 GB/s. | 1258 MHz: [memory-system.md](measurements/memory-system.md). Dynamically reached 1408 MHz on the overclocked `Default` profile: [round7.md](measurements/round7.md). |
 | LDS bandwidth | A 32-bit load returns after 32 cycles; the whole card reads 11.5 TB/s in HIP's default WGP mode and 21.9 TB/s in CU mode. | [lds-and-special-loads.md](measurements/lds-and-special-loads.md). |
 | Dual-issue VALU | Every dual-issue pair allowed by the guide runs at two operations per cycle; most vector instructions issue once per cycle and have a 5-cycle dependent latency. | [execution-core.md](measurements/execution-core.md). |
 | Card-wide periodic pauses | Earlier displays-on runs read 380 to 1,023 pauses/s and about 0.6 to 1.4 us per pause, around 1.1 us in the regular-pause characterization. The 2026-11-26 rerun read 683 to 1,029 median events per 0.500 s, about 1,366 to 2,058/s; blanking both displays stopped them. | [scheduling-and-clocks.md](measurements/scheduling-and-clocks.md), [ext-review-checks.md](measurements/ext-review-checks.md). |
+| llama.cpp BF16 reply speed with patch 0007 | Passed the quality test: the 3B median rose from 78.158 to 86.132 tokens/s (10 % faster) at `-ub 1`, with the same top token at 99.951 % of the tested positions. The faster FP8 prompt route is UNPROVEN. | Stock `Testing`, 317 W cap, 1258 MHz memory: [ai-speed.md](measurements/ai-speed.md). |
 
 ## Key findings
 
@@ -43,8 +48,18 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - The CPU-only `rocjitsu` comparison covered all 11 dense forms with about 1 million outputs each and 9 of the 11 sparse forms, excluding the two 4-bit ones, with valid indices.
   - Both models also match all 278,635 recorded card outputs.
   - They differ only for the 8-bit integer sparse form with invalid indices on AMD's SIMD code paths, which AMD's header calls unspecified.
+  - That comparison came before Round 14 E2, below, which adds the two 4-bit forms and finds the same split for them with random index words.
   - AMD's `rocjitsu` code is in ROCm/rocm-systems under the MIT licence.
   - Sources: [matrix-arithmetic.md](measurements/matrix-arithmetic.md), [ext-review-checks.md](measurements/ext-review-checks.md).
+
+- **The two 4-bit sparse forms also agree with `rocjitsu` on valid indices, so all 11 sparse forms are now covered.**
+  - This Round 14 E2 run used the CPU only, with no GPU.
+  - MEASURED: 0 disagreements in 1,024,000 outputs per case per level, for K=32 key 0, K=32 key 1, and K=64 at all four AMD CPU levels.
+  - MEASURED: with random index words the scalar level still agrees on every output, while the SIMD levels disagree on 94.8 to 96.5 % of outputs.
+  - MEASURED: the deliberate break disagrees on 96.8 to 97.1 % of valid-index outputs, so the check can fail.
+  - The card run's raw outputs were not kept. The control regenerates its inputs and matches the recorded counts in 24 of 24 rows, so it compares counts, not individual card outputs.
+  - INFERRED: the study's 4-bit sparse model matches `rocjitsu`'s scalar and SIMD code on valid indices. The card agreement was measured earlier.
+  - Source: [round14-e2-rocjitsu-sparse4.md](measurements/round14-e2-rocjitsu-sparse4.md), with pre-run predictions in [round14-e2-expectations.md](measurements/round14-e2-expectations.md).
 
 #### Matrix-adder rounding error
 
@@ -99,7 +114,17 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - In Round 10 Item 3 Step 1, two repeats had `CONTROLS FAILED` on `verdict_line`, `repeats`, `hip_base_cold_r`, and `vk_base_cold_r`: `hip-base-p` read `163.6 ns` in r1 (`cell_clock PASS`) and `164.9 ns` in r2 (`cell_clock FAIL`) against `vk-base-p` `254.4–295.0 ns`, so no causal reading is claimed.
   - Adding `warm=150` to `r10_cl3` fixed the HIP SCLK drift, giving `<0.1%` spread across 3 pinned `1124 MHz` repeats, `251.2–252.4 ns` random and `167.7–169.1 ns` page.
   - The Vulkan leg missed `VKG_SPV` and stays open.
+  - Round 14 A1, below, puts in doubt that the Infinity Cache slows down with the memory clock. It is not disproved.
   - Sources: [round10.md](measurements/round10.md), [kimi-followups.md](measurements/kimi-followups.md).
+
+- **A random read inside the Infinity Cache stayed fast with the memory clock at 96 MHz, which puts the earlier pinned-clock reading in doubt.**
+  - MEASURED on the overclocked card, `auto`, unpinned: two clean 32 MiB chases took 130.6 and 138.4 ns (463 and 448 cycles). The prediction was slower than 345.1 ns, the figure pinned at 456 MHz.
+  - The 138.4 ns point ran at 3.23 GHz core clock against 3.22 GHz for the pinned run, so the core clock does not explain the gap (INFERRED core clock).
+  - MEASURED in a follow-up: running the earlier command and the single-size command back to back read 473.1 and 463.5 cycles (ratio 1.02, SAME), so the way the command ran does not explain the gap.
+  - INFERRED: the gap comes from the clock setting or from pinning itself. The run does not tell those apart.
+  - MEASURED: a 1 GiB chase let the memory clock fall from 1124 to 96 MHz while it ran, and averaged about 850 ns.
+  - Several parts gave no verdict: the bandwidth points were too short for the clock sampler, and every clean L2 point was at 96 MHz.
+  - Sources: [round14-a1-ladder.md](measurements/round14-a1-ladder.md), with pre-run predictions in [round14-a1-expectations.md](measurements/round14-a1-expectations.md).
 
 #### Load retirement and cross-dispatch cache behavior
 
@@ -196,6 +221,7 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - On 2026-11-26 the study probes ran on this RX 9070 XT under ROCm 10.2 at `-O3` and `-O1`: 64 of 256 results were wrong, bit-identical to no-`V_NOP` assembly, and the per-lane `if` was wrong at the same counts.
   - The companion RDNA 3 study measured 44 of 256 wrong on an RX 7900 XT (`gfx1100`).
   - Standalone upstream-draft packages for all three compiler issues, call boundary, per-lane `if` and EXEC, and IR sinking of `permlane` `fetch_inactive` sources, live in [bugreports/README.md](bugreports/README.md).
+  - [bugreports/fixes/README.md](bugreports/fixes/README.md) has eleven suggested LLVM patches for the three bugs. Nothing has been filed upstream. The bug 02 fix is a warning, not a code change, so the affected code is still wrong. No record shows the patched compiler's output being run on a GPU. MEASURED final lit result with the patches: 7608 tests discovered, 10 failed (0.13%). Unpatched baseline, which covered a smaller set of tests: 5268 tests discovered, 9 failed (0.17%).
   - Sources: [compiler-and-hazards.md](measurements/compiler-and-hazards.md), [leftovers-c-b.md](measurements/leftovers-c-b.md), [ext-review-checks.md](measurements/ext-review-checks.md).
 
 #### Vulkan hardware parity and RADV execution modes
@@ -228,6 +254,15 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - The 95 % upper bound was at most 0.39 %, and the same-offset break passed.
   - Sixty seconds later, after the screensaver blanked both outputs (`dpms=Off`), three runs of the exact same binary logged 0 events across all 16 waves, matching the earlier unattended `dpms=Off` Slot 1 run, also 0 events.
   - Source: [ext-review-checks.md](measurements/ext-review-checks.md).
+
+#### The late group after a quiet spell (Round 14)
+
+- **The 18 us late group from the earlier study did not come back in the repeat run.**
+  - MEASURED on the overclocked card, `auto`, unpinned, through Mesa RADV: the median drain was 0.40 us at every quiet body from 30,000 to 60,000 cycles.
+  - The known-answer check X1 failed, so the busy-memory and poke arms (B and D) are not interpreted, as preregistered.
+  - MEASURED, not planned and read after the verdicts: 0.5 to 5.5 % of dispatches at bodies from 34,000 cycles up still had one group ending about 79 us late, and none did at 30,000.
+  - An earlier run the same day, with CPU load average 25 to 30, saw a late group of 29 to 32 us but gave no verdict. Whether host load matters is INFERRED at most and untested.
+  - Sources: [round14-a4-drain.md](measurements/round14-a4-drain.md), with pre-run predictions in [round14-a4-expectations.md](measurements/round14-a4-expectations.md).
 
 #### Vulkan clocks, fixed cadence, and HIP stream priority
 
@@ -316,6 +351,7 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - The checks comprised 522 jobs of arithmetic and conversion checks at two clock states, three heavy bursts beside a GPU-resident bit check with 3.0 x 10^10 matrix instructions, and a 2 s whole-card run.
   - There were zero mismatches and identical results from run to run.
   - These are short exact-value checks; a sustained heavy load was not tested.
+  - Later FP8 replay checks on this card produced wrong results with undervolted profiles (MEASURED, [ai-speed.md](measurements/ai-speed.md)). The study then set the overclock profile to a 330 W cap and 0 mV, and the published runner refuses the older settings (READ in `scripts/study-llm.sh`). Do not recreate the undervolt to reproduce earlier tables.
   - Source: [round5.md](measurements/round5.md).
 - **ROCm 10.2 gives the same results as 10.1, and vLLM's FP8 decode speed comes in two levels that the ROCm version does not explain.**
   - FP8 perplexity is identical to the last digit, 9.725647880183923.
@@ -332,6 +368,19 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - In one warmed engine the step time was 6.82 ms at every context length, 151.5 and 147.7 tokens/s by the old method, which differs only by how it counts steps.
   - The engine-busy sampler used for outside-view measurements reads 0.04 to 0.13 ms per frame high and does not see HIP work.
   - Sources: [round5.md](measurements/round5.md), [llm-runtimes.md](measurements/llm-runtimes.md).
+
+#### Faster local AI, round 1
+
+- **One speedup passed the quality test, BF16 replies 10 % faster with llama.cpp patch 0007, and the faster FP8 prompt route stays UNPROVEN.**
+  - MEASURED on stock `Testing`: the 3B BF16 reply median rose from 78.158 to 86.132 tokens/s (ratio 1.1020). Against the switch-off logits the mean KL printed as 0.000000, the largest KL at one position was 0.000088, perplexity differed by 0.000230, and the top token was the same at 99.951 % of the tested positions. The outputs are not identical, and whole replies were not compared. Both arms ran at `-ub 1`, and this is a reply-path change only.
+  - MEASURED, UNPROVEN: route b (FP8 weights with 16-bit activations) read 512-token prompts on the 3B 1.38x faster on stock and 1.39x on overclocked `Default`, each against the same study build with the route switched off. Longer prompts and the 8B gained 1.04x to 1.10x on stock. Reply speed was unchanged.
+  - Route b's mean KL against the unmodified route (the study's llama.cpp build with the switch unset, not upstream llama.cpp) is 1.4e-5 to 1.5e-5, over the 1e-5 bar, which the owner kept. It stays measured but not accepted. The unmodified route moves by about the same amount when only its batch size changes.
+  - Route b0, which also converts activations to FP8, gave NaN in 3 of 5 runs. The cause was not found, and it is marked do-not-use and parked.
+  - MEASURED on stock at `-ub 1`: `GGML_CUDA_GRAPH_OPT=1` matches on the reported quality measures (mean KL printed as 0.000000, the same perplexity to six decimals) with 2 to 3.5 % slower replies.
+  - MEASURED: vLLM's `VLLM_USE_AOT_COMPILE=0` had no effect on steady speed. Start-up was about 6 s slower (READ from the engine logs).
+  - MEASURED on stock: a short PyTorch FP8 check, 1 s per GEMM shape, had no hang, GPU reset, or NaN. Long FP8 loads are still untested.
+  - An on-demand local server meant to replace Ollama is ready but switched off.
+  - Source: [ai-speed.md](measurements/ai-speed.md).
 
 #### FSR timing and memory-clock scaling
 
@@ -384,6 +433,24 @@ Wall-clock rates describe this card in the named configuration, not a stock card
   - Radiance Caching 0.9.0 at 720p ran at 3.730 to 3.750 ms/frame (266.7 to 268.1 FPS) on WMMA, whereas disabling WMMA failed Vulkan compute pipeline creation (`hr 0x80070057`, 0 frames).
   - Source: [round13-ffx-suite.md](measurements/round13-ffx-suite.md).
 
+#### Frame pacing tools and a flip-queue prototype
+
+- **The frame-time tracer's kernel times matched the test client's presented times frame by frame, 22,800 of 22,800, with both coming from one kernel clock source.**
+  - The tracer is `src/frametrace` and the Vulkan and Wayland test client is `src/flipclient`. The checks ran on 2026-12-16 on a 2560x1440, 360 Hz screen with variable refresh on, under kernel 7.3.8.
+  - MEASURED: every client time was within 0.1 ms of a kernel vblank time, at most 1.0 us apart. This shows that the plumbing works and the right display controller was read. It is not an independent check of scanout timing.
+  - The planned alternating cadence (median neighbor difference 4.0 +- 0.3 ms) was met in 2 of 6 runs. The study's notes put the miss down to the compositor, not the tracer (READ).
+  - MEASURED: from the end of flip programming to the next frame start, the median was 0.470 to 0.471 ms, with a CPU load average of 15 at the start of the run.
+  - MEASURED: the alternating run had 3 late flips of 1400, about 306 us later than the rest. The cause is not identified.
+  - Source: [frame-pacing-tracer.md](measurements/frame-pacing-tracer.md).
+- **The flip-queue prototype has been built and compile-checked but has never been booted on the card, so nothing here is a measurement of the flip queue.**
+  - It is test-only. A kernel patch in `patches/linux/`, off unless booted with `amdgpu.flipq=1`, lets a program ask for a frame to be shown at a set time. `src/kmsflip` is its test client and `frametrace flipq` its scorer (READ).
+  - In the 7.3.8 tree the study read, the AMD display driver had no flip queue that a program could call (READ). That tree carried a distribution's patches, and mainline was not compared.
+  - Whether a frame-length write made mid-frame changes the frame on screen or only the next one is the open question it is built to answer.
+  - The patched kernel builds with no warnings and boots in QEMU, which has no AMD display hardware, so the flip queue path did not run (READ, study log).
+  - The outside review gate is not passed: two objections to the kernel patch stand.
+  - It is not for upstream, and a wrong timing write can leave a black screen until a reboot.
+  - Source: [flip-queue-prototype.md](measurements/flip-queue-prototype.md).
+
 ### Figures
 
 All figures are generated reproducibly by `scripts/make_figures.py` using values transcribed from the committed measurement tables (PNG + SVG in `figures/`).
@@ -426,7 +493,7 @@ The study's empirical additions include the three compiler correctness findings 
 - **Compiler and runtime: ROCm 10.1, HIP 7.16, and AMD clang 24.**
   - Later comparisons include ROCm 10.2 and upstream Fedora clang 22.1.8.
   - The Vulkan probes use Mesa RADV 27.0.0-devel.
-- Operating system: Linux kernel 7.3.4.
+- Operating system: Linux kernel 7.3.4. The frame pacing checks of 2026-12-16 ran under kernel 7.3.8.
 - **Power-reading caveat: a 1.2x regulator-level power-limit mod is installed.**
   - Reported watts are scaled down on the main rail and are not true board power.
   - The study notes document the mod; these probes did not measure it.
@@ -447,14 +514,26 @@ Early in the study, a new memory overclock took effect only after the displays b
 | Folder | What it holds |
 |---|---|
 | `bugreports/` | Three standalone upstream-draft AMDGPU/HIP bug-report packages: `01` call-boundary WMMA hazard, `02` WMMA under partial EXEC, and `03` IR-sunk `permlane` `fetch_inactive` source, plus CPU-only verifiers with deliberate breaks. |
+| `bugreports/fixes/` | Eleven suggested LLVM patches for bugs `01` to `03`, not filed upstream. |
 | `figures/` | PNG and SVG figures generated reproducibly by `scripts/make_figures.py` from values transcribed from the committed tables. |
 | `measurements/` | Measurement write-ups, expectations written before runs, and `gaming-tables/` with three derived CSV tables. |
 | `notes/` | The study plan, first-hour record, session guide, reading notes on the hardware and software stack, and `notes/plans/` with the matrix-arithmetic test plan. |
+| `patches/` | Patches to other projects (Linux, llama.cpp, LLVM), with a table and a licence note in [its README](patches/README.md). |
+| `patches/linux/` | The test-only flip-queue kernel patch. It has never been booted on the card. |
+| `patches/llama.cpp/` | The llama.cpp FP8 patch series for RDNA 4, with the base diff and per-patch status in [its README](patches/llama.cpp/README.md). |
 | `scripts/` | One `study-*.sh` entry point per study lane, Python checkers and table builders, expected machine-code patterns, independent replication kit `replicate_top5.sh`, raw-run archiver `archive_runs.py`, and CPU checks `reproduce_nocard.sh` and `env_manifest.py`. `scripts/round5/` through `scripts/round13/` hold the later rounds' wrappers and analysis scripts. |
 | `scripts/extcheck/` | CPU-only external-review builders, extractors, scanners, and chance controls. |
 | `scripts/round10/` | Later-round probe tooling, including `pin_mclk.sh` and its `selftest-p0.sh` dry-run suite. |
+| `scripts/round14/` | The Round 14 A1 and A4 run scripts. |
+| `scripts/llm-serve.sh` | Launcher for the on-demand local chat server. |
 | `src/` | HIP probes, Vulkan host programs, and Vulkan shaders. `src/round5/` through `src/round13/` hold the later rounds' probes. |
 | `src/extcheck/` | The standalone `rocjitsu` comparison and RDNA 3 compiler-hazard control source. |
+| `src/flipclient/` | The Vulkan and Wayland test client that presents frames on a planned schedule. |
+| `src/frametrace/` | The frame-time tracer and scorer, built on kernel display trace events. |
+| `src/kmsflip/` | The text-console test client for the flip-queue prototype, not yet run on real hardware. |
+| `src/aispeed/` | The benchmark rig that compares llama.cpp, vLLM, and PyTorch speed, A against B, in fresh processes. |
+| `src/ondemand-proxy/` | The small local proxy that starts the chat server on demand and unloads it when idle. |
+| `src/round14/` | Round 14 tools: the A1 memory-clock ladder, the A4 drain analysis, the thermal guard, and the A4 poke shader. |
 | Git-ignored directories | `runs/`, `build/`, `toolchains/`, and `sources/` are not committed. Raw run data is not in the repository. |
 
 Each write-up names its run folder and the script and mode that produced it. The committed tables preserve the results; `scripts/archive_runs.py` maps committed Markdown references to raw run archives and creates deterministic, scrubbed, checksummed bundles.
@@ -480,6 +559,8 @@ Each write-up names its run folder and the script and mode that produced it. The
 | [vulkan-view.md](measurements/vulkan-view.md) | The same hardware through Vulkan compute and RADV. |
 | [leftovers-c-a.md](measurements/leftovers-c-a.md) | Follow-up probes of the execution core, memory, LDS, and compiler hazards. |
 | [leftovers-c-b.md](measurements/leftovers-c-b.md) | Follow-up probes of matrix rules, scheduling, special loads, Vulkan, and arithmetic error. |
+| [matrix-vector-issue.md](measurements/matrix-vector-issue.md) | Matrix and vector issue on one SIMD, wave priority, expert scheduling, and vendor GEMM traces. |
+| [fp64-emulation.md](measurements/fp64-emulation.md) | FP64 and FP32 emulation with INT8 WMMA and Chinese remainder reconstruction, including speed, accuracy, and expert-mode tests. |
 | [ext-review-checks.md](measurements/ext-review-checks.md) | No-card compiler and arithmetic checks, pause chance controls, the ROCm 10.2 card follow-up, and the same-session displays-on versus displays-off pause A/B run. |
 | [round5.md](measurements/round5.md) | Overclock bit-exact checks, engine-sampler offset, real FP8 decode-kernel power, vLLM decode gap, and start clock. |
 | [round6.md](measurements/round6.md) | ROCm 10.2 against 10.1 and profiler counters on real decode kernels. |
@@ -491,6 +572,9 @@ Each write-up names its run folder and the script and mode that produced it. The
 | [round11.md](measurements/round11.md) | PCIe copies, RADV ray queries, video-engine checks, and graphics runs with thermal stops or failed controls; failed graphics fill rates are not results. |
 | [kimi-followups.md](measurements/kimi-followups.md) | Pinned cache latency, paused-`falcond` FSR 4.1.2 MCLK scaling, vLLM mode sweep, and warmed pinned HIP Item 3 follow-up. |
 | [blindspot-followups.md](measurements/blindspot-followups.md) | Round 12 RADV CU-mode proof, HIP/Vulkan graphics overlap, store hints, load width and clustering, and Vulkan wave32/wave64 matrix work. |
+| [round14-a1-ladder.md](measurements/round14-a1-ladder.md) | Round 14 A1 memory-clock ladder: Infinity Cache latency at 96 MHz memory clock and the back-to-back follow-up. |
+| [round14-a4-drain.md](measurements/round14-a4-drain.md) | Round 14 A4 repeat run for the 18 us late group, which did not reproduce. |
+| [round14-e2-rocjitsu-sparse4.md](measurements/round14-e2-rocjitsu-sparse4.md) | Round 14 E2 CPU-only `rocjitsu` cross-check of the two 4-bit sparse forms. |
 
 Two earlier follow-up passes have no separate measurement file; their results appear in new sections of the lane files.
 
@@ -500,6 +584,8 @@ Two earlier follow-up passes have no separate measurement file; their results ap
 |---|---|
 | [gaming-route.md](measurements/gaming-route.md) | An upscaler's neural network on the headless vkd3d-proton, dxil-spirv, and RADV route. |
 | [gaming-probes.md](measurements/gaming-probes.md) | Vulkan and HIP probes of dispatch gaps, queues, bursts, clock steps, and preemption. |
+| [frame-pacing-tracer.md](measurements/frame-pacing-tracer.md) | Frame-time tracer and test client, with checks of the frame-by-frame match and of flip programming to frame start. |
+| [flip-queue-prototype.md](measurements/flip-queue-prototype.md) | Test-only flip-queue prototype: design, planned tests, and state. Never booted on the card, no measurements. |
 | [fsr4-predictions.md](measurements/fsr4-predictions.md) | Pre-run outside-view FSR 4 predictions, kept separate from the later measured results. |
 | [round13-ffx-suite.md](measurements/round13-ffx-suite.md) | Round 13 AMD FidelityFX suite inventory, ML vs analytic frame generation, FSR 4.1.2/3.1.6, Ray Regeneration, Radiance Caching, and SAD/MSAD, texture, FP16-beside-texture, and Vulkan async-compute probes. |
 | [round13-mit-stats.md](measurements/round13-mit-stats.md) | Round 13 RADV/ACO compiled-code instruction statistics across 364 pipelines from 12 MIT FidelityFX SDK v1.1.4 components. |
@@ -513,6 +599,7 @@ Two earlier follow-up passes have no separate measurement file; their results ap
 | [llm-workload-3.md](measurements/llm-workload-3.md) | LLM round 3: FP8 decode power, the exact 8B reference attempt, cache state, counters, and overlap timestamps. |
 | [llm-runtimes.md](measurements/llm-runtimes.md) | LLM round 4: PyTorch, vLLM, and llama.cpp on the overclocked profile, including the PyTorch hangs. |
 | [llm-8b-exact.md](measurements/llm-8b-exact.md) | The 8B files against the FP8 checkpoint's own weights converted exactly. |
+| [ai-speed.md](measurements/ai-speed.md) | Faster local AI, round 1: llama.cpp FP8 routes and BF16 reply loads, vLLM and PyTorch checks, and the on-demand server. |
 
 Matching `*-expectations.md` files store pre-run predictions, so they are not given separate table rows.
 
@@ -520,7 +607,7 @@ Matching `*-expectations.md` files store pre-run predictions, so they are not gi
 
 ### Result labels and verification rules
 
-- **MEASURED** means observed in a run on this card. The write-up names the run folder.
+- **MEASURED** means observed in a run on this card. The write-up names the run folder. A few later pages also use it for a tool run off the card, such as a CPU-only check or a compiler test run, and say so.
 - **READ** means taken from a document, source file, machine-code listing, or driver dump.
 - **INFERRED** means reasoned from measurements rather than observed directly.
 
@@ -542,7 +629,7 @@ The scripts read `local.env` in the repository root when that file exists. Copy 
 
 | Setting | Purpose |
 |---|---|
-| `STUDY_GPU_LOCK` | Lock file that serializes GPU jobs. The default is `runs/gpu.lock`. |
+| `STUDY_GPU_LOCK` | Lock file that serializes GPU jobs. The default is `runs/gpu.lock`. Use an absolute path; a relative one is taken from the checkout. |
 | `LLM_BUILD_ROOT` | Folder containing the llama.cpp builds and the perplexity text. |
 | `LLM_MODELS` | Folder containing the GGUF models. |
 | `RDNA3_DIR` | Optional: a checkout of the RDNA 3 companion repository, used by `scripts/first-hour.sh`. |
@@ -550,7 +637,7 @@ The scripts read `local.env` in the repository root when that file exists. Copy 
 
 ROCm 10.1 is found through `ROCM_PATH` in the environment, not through `local.env`. The Vulkan probes also need Mesa RADV and `glslc`. The LLM study needs the external builds, models, and runtime environments described in its measurement files.
 
-Every GPU job takes the shared lock, runs under `nice`, refuses to start below 8 GB of free memory, and logs clocks before and after; whole-card jobs keep to a hotspot limit. The LLM script `scripts/study-llm.sh` adds a game check, a `systemd-run` scope with a 10 GB host-memory cap and no swap, and a 20 ms thermal guard that stops the job at a 95 C hotspot or 100 C memory temperature, if the hotspot sensor becomes unreadable, or if the guard itself is lost. An unreadable memory temperature only logs a warning and the job goes on.
+Every GPU job takes the shared lock, runs under `nice`, refuses to start below 8 GB of free memory, and logs clocks before and after; whole-card jobs keep to a hotspot limit. Two stand-alone runners are exceptions: `scripts/fp64emu_run_all.sh` and `scripts/fp8sat_run_all.sh` take only the lock and a time limit, with no thermal stop and no memory check. The LLM script `scripts/study-llm.sh` adds a game check, a `systemd-run` scope with a 10 GB host-memory cap and no swap, and a 20 ms thermal guard that stops the job at a 95 C hotspot or 100 C memory temperature, if the hotspot sensor becomes unreadable, or if the guard itself is lost. An unreadable memory temperature only logs a warning and the job goes on.
 
 Whole-card loads can heat this card quickly, especially on an overclock. Keep added loads short and do not bypass the thermal guard. `scripts/study-overclock.sh` and some `scripts/study-home.sh` steps change card settings; they are not part of a normal probe run.
 
@@ -603,7 +690,7 @@ python3 -I scripts/make_figures.py --out-dir figures
 
 ## Status and open questions
 
-The nine hardware lanes and their follow-up passes are measured, reviewed, and rerun. The gaming studies, four LLM rounds, and exact 8B comparison are complete and reviewed. Later follow-ups add pinned memory-clock, load/store, ray-query, video, and scheduling measurements with the limits stated above.
+The nine hardware lanes and their follow-up passes are measured, reviewed, and rerun. The gaming studies, four LLM rounds, and exact 8B comparison are complete and reviewed. Later follow-ups add matrix-versus-vector issue, expert scheduling, FP64 and FP32 emulation, pinned memory-clock, load/store, ray-query, video, and scheduling measurements with the limits stated in the linked files. Round 14 and round 1 of the faster local AI work also leave items open, listed below.
 
 - **Hardware, clocks, and profiling**
   - **Sustained heavy loads and some profile changes remain untested.**
@@ -614,6 +701,13 @@ The nine hardware lanes and their follow-up passes are measured, reviewed, and r
     - The ROCm version does not explain it.
   - **Round 10 Item 3's full causal closure remains open.**
     - Its first pinned controls failed, and the warmed follow-up fixed HIP drift while the Vulkan leg missed `VKG_SPV`.
+  - **Why the Infinity Cache read so much faster at 96 MHz than in the pinned run is open.**
+    - The clock setting and pinning itself are not separated, and the fabric clock was not recorded. The earlier reading that the Infinity Cache sits in the memory-clock domain is in doubt, not disproved.
+    - Whether cache-resident loads raise the memory clock, and whether L2 cycles move with it, got no verdict.
+  - **Whether the 18 us late group is gone on this setup is open.**
+    - It may need a condition the repeat run did not have, such as host load. Whether the rare 79 us group is the same mechanism is not known.
+  - **The compiler fixes are suggestions that have not been filed upstream.**
+    - Their known limits are listed in [bugreports/fixes/README.md](bugreports/fixes/README.md).
 - **Workloads**
   - **Longer questions inside a running game remain open.**
     - Some questions are not reachable through HIP or Vulkan.
@@ -625,6 +719,15 @@ The nine hardware lanes and their follow-up passes are measured, reviewed, and r
     - The later 17-start sweep characterizes several modes but does not diagnose the original split.
   - **FSR 4 per-dispatch names are inferred from one instrumented run.**
     - Timestamp perturbation, unverified core clock, and the difference from normal-run totals remain explicit limits.
+  - **Route b's FP8 prompt speedup remains UNPROVEN, and route b0 is parked.**
+    - Route b stays above the 1e-5 KL bar. Route b0 needs another debugging round and remains do-not-use.
+  - **Parts of the faster local AI round were not done.**
+    - The FP8 reply path with hardware conversion was not built, HIP graph capture was not tested with the new routes, the PyTorch FP8 long-load test was not run, and no local patch was sent upstream.
+    - The slow and fast vLLM start levels did not appear in six starts, which is weak evidence that they are gone.
+  - **The cause of the late flips is not identified.**
+    - The wider frame steps and the in-game pacing test were not run.
+  - **The flip-queue prototype is untested on hardware.**
+    - None of its planned tests has run.
 - **Scope and replication**
   - **Other GPUs, multi-GPU runs, and real chat workloads are outside the measured scope.**
     - Independent replication on stock hardware remains outstanding.

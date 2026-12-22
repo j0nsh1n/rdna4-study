@@ -1,0 +1,251 @@
+From e98635444aab590a5212839f9f13002f424b3e31 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:24:45 -0800
+Subject: [PATCH 3/5] [AMDGPU] Warn about WMMA/SWMMAC under lane-divergent
+ control flow
+
+WMMA and SWMMAC ignore EXEC: they read and write every lane. Under a
+per-lane if, after a per-lane early return, or in a loop with a per-lane
+trip count, the switched-off lanes are still read and overwritten, and the
+result is wrong. The compiler cannot pick values for those lanes, so it now
+warns. SIAnnotateControlFlow finds the blocks control-dependent on a
+divergent branch (post-dominance) and warns for each WMMA/SWMMAC there. It
+runs at every optimization level.
+
+Verified: new lit test wmma-divergent-cf-warning.ll (-O0 and -O2): warns
+for the three bad shapes, silent for a select, a wave-uniform branch and a
+WMMA after the join; fails without the call and passes with it.
+CodeGen/AMDGPU, Transforms/Sink, Transforms/InstCombine lit: same 9
+failures as the unpatched baseline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Target/AMDGPU/SIAnnotateControlFlow.cpp   |  58 +++++++++
+ .../AMDGPU/wmma-divergent-cf-warning.ll       | 119 ++++++++++++++++++
+ 2 files changed, 177 insertions(+)
+ create mode 100644 llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
+
+diff --git a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+index 297038e63..a1aabc7cd 100644
+--- a/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
++++ b/llvm/lib/Target/AMDGPU/SIAnnotateControlFlow.cpp
+@@ -14,12 +14,15 @@
+ #include "AMDGPU.h"
+ #include "AMDGPUTargetMachine.h"
+ #include "GCNSubtarget.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/PostDominators.h"
+ #include "llvm/Analysis/UniformityAnalysis.h"
+ #include "llvm/CodeGen/MachineDominators.h"
+ #include "llvm/CodeGen/TargetPassConfig.h"
+ #include "llvm/IR/BasicBlock.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/DiagnosticInfo.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/IntrinsicsAMDGPU.h"
+@@ -64,6 +67,8 @@ private:
+ 
+   bool isUniform(CondBrInst *T);
+ 
++  void warnWMMAUnderDivergentBranch();
++
+   bool isTopOfStack(BasicBlock *BB);
+ 
+   Value *popSaved();
+@@ -123,6 +128,57 @@ bool SIAnnotateControlFlow::isUniform(CondBrInst *T) {
+   return UA->isUniformTerminator(T) || T->hasMetadata("structurizecfg.uniform");
+ }
+ 
++/// Warn about WMMA/SWMMAC intrinsics under lane-divergent control flow. EXEC
++/// does not mask them: they read and write every lane, so a narrowed EXEC
++/// gives a wrong result.
++void SIAnnotateControlFlow::warnWMMAUnderDivergentBranch() {
++  SmallVector<CallInst *, 4> Calls;
++  for (BasicBlock &BB : *F)
++    for (Instruction &I : BB) {
++      auto *CI = dyn_cast<CallInst>(&I);
++      if (!CI)
++        continue;
++      const Function *Callee = CI->getCalledFunction();
++      if (!Callee)
++        continue;
++      StringRef Name = Callee->getName();
++      if (Name.starts_with("llvm.amdgcn.wmma.") ||
++          Name.starts_with("llvm.amdgcn.swmmac."))
++        Calls.push_back(CI);
++    }
++
++  if (Calls.empty())
++    return;
++
++  PostDominatorTree PDT(*F);
++  SmallPtrSet<BasicBlock *, 16> Divergent;
++
++  for (BasicBlock &X : *F) {
++    auto *Term = dyn_cast<CondBrInst>(X.getTerminator());
++    if (!Term || isUniform(Term))
++      continue;
++
++    // Classic control dependence: blocks between a successor and X's
++    // immediate post-dominator run only for the lanes taking that edge.
++    auto *XNode = PDT.getNode(&X);
++    auto *IPDom = XNode ? XNode->getIDom() : nullptr;
++    for (BasicBlock *S : successors(&X))
++      for (auto *N = PDT.getNode(S); N && N != IPDom; N = N->getIDom()) {
++        if (!N->getBlock())
++          break;
++        Divergent.insert(N->getBlock());
++      }
++  }
++
++  static const char Msg[] =
++      "WMMA/SWMMAC in lane-divergent control flow ignores EXEC: it reads and "
++      "writes every lane";
++  for (CallInst *CI : Calls)
++    if (Divergent.count(CI->getParent()))
++      F->getContext().diagnose(DiagnosticInfoUnsupported(
++          *F, Msg, CI->getDebugLoc(), DS_Warning));
++}
++
+ /// Is BB the last block saved on the stack ?
+ bool SIAnnotateControlFlow::isTopOfStack(BasicBlock *BB) {
+   return !Stack.empty() && Stack.back().first == BB;
+@@ -333,6 +389,8 @@ bool SIAnnotateControlFlow::closeControlFlow(BasicBlock *BB) {
+ /// Annotate the control flow with intrinsics so the backend can
+ /// recognize if/then/else and loops.
+ bool SIAnnotateControlFlow::run() {
++  warnWMMAUnderDivergentBranch();
++
+   bool Changed = false;
+ 
+   for (df_iterator<BasicBlock *> I = df_begin(&F->getEntryBlock()),
+diff --git a/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
+new file mode 100644
+index 000000000..88bc71b34
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/wmma-divergent-cf-warning.ll
+@@ -0,0 +1,119 @@
++; RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1201 -O0 -o /dev/null < %s 2>&1 | FileCheck %s --implicit-check-not=WMMA/SWMMAC
++; RUN: llc -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1201 -O2 -o /dev/null < %s 2>&1 | FileCheck %s --implicit-check-not=WMMA/SWMMAC
++
++; WMMA ignores EXEC: it reads and writes every lane. Under a lane-divergent
++; branch, early return or per-lane loop the switched-off lanes are still read
++; and overwritten, so the compiler warns. A select, a wave-uniform branch or a
++; WMMA after the join stays silent.
++
++; CHECK: warning: {{.*}} in function bad_if {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function bad_early_return {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++; CHECK: warning: {{.*}} in function bad_perlane_loop {{.*}}: WMMA/SWMMAC in lane-divergent control flow ignores EXEC
++
++declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half>, <8 x half>, <8 x float>)
++declare i32 @llvm.amdgcn.workitem.id.x()
++
++define amdgpu_kernel void @bad_if(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %end
++then:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %end
++end:
++  ret void
++}
++
++define amdgpu_kernel void @bad_early_return(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gone = icmp sge i32 %l, %n
++  br i1 %gone, label %exit, label %work
++exit:
++  ret void
++work:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  ret void
++}
++
++define amdgpu_kernel void @bad_perlane_loop(ptr addrspace(1) %pa, ptr addrspace(1) %trip, ptr addrspace(1) %out) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %gt = getelementptr i32, ptr addrspace(1) %trip, i64 %i
++  %t = load i32, ptr addrspace(1) %gt
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  br label %loop
++loop:
++  %k = phi i32 [ 0, %entry ], [ %k1, %loop ]
++  %c = phi <8 x float> [ zeroinitializer, %entry ], [ %d, %loop ]
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> %c)
++  %k1 = add i32 %k, 1
++  %more = icmp slt i32 %k1, %t
++  br i1 %more, label %loop, label %done
++done:
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  ret void
++}
++
++define amdgpu_kernel void @good_select(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %valid = icmp slt i32 %l, %n
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a0 = load <8 x half>, ptr addrspace(1) %ga
++  %a = select i1 %valid, <8 x half> %a0, <8 x half> zeroinitializer
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  ret void
++}
++
++define amdgpu_kernel void @good_uniform_if(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %any = icmp sgt i32 %n, 0
++  br i1 %any, label %then, label %end
++then:
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a = load <8 x half>, ptr addrspace(1) %ga
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  br label %end
++end:
++  ret void
++}
++
++define amdgpu_kernel void @good_after_join(ptr addrspace(1) %pa, ptr addrspace(1) %out, i32 %n) {
++entry:
++  %l = call i32 @llvm.amdgcn.workitem.id.x()
++  %i = zext i32 %l to i64
++  %ga = getelementptr <8 x half>, ptr addrspace(1) %pa, i64 %i
++  %a0 = load <8 x half>, ptr addrspace(1) %ga
++  %valid = icmp slt i32 %l, %n
++  br i1 %valid, label %then, label %join
++then:
++  %a1 = fadd <8 x half> %a0, %a0
++  br label %join
++join:
++  %a = phi <8 x half> [ %a0, %entry ], [ %a1, %then ]
++  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v8f16(<8 x half> %a, <8 x half> %a, <8 x float> zeroinitializer)
++  %go = getelementptr <8 x float>, ptr addrspace(1) %out, i64 %i
++  store <8 x float> %d, ptr addrspace(1) %go
++  ret void
++}
+-- 
+2.56.1
+

@@ -1,0 +1,6 @@
+llama_perf_context_print:        load time =    1541.56 ms
+llama_perf_context_print: prompt eval time =       0.00 ms /  2048 tokens (    0.00 ms per token,      inf tokens per second)
+llama_perf_context_print:        eval time =       0.00 ms /     1 runs   (    0.00 ms per token,      inf tokens per second)
+llama_perf_context_print:       total time =    1705.20 ms /  2049 tokens
+llama_perf_context_print:    graphs reused =          3
+llama_perf_context_print:   graph reallocs =          0    /     0        (same size) / (changed size)

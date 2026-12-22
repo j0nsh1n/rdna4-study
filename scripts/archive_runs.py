@@ -32,6 +32,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -44,6 +45,60 @@ _HOME_PRE = "/" + "home/"
 _USERS_PRE = "/" + "Users/"
 _HOME_RE = re.compile(r"(?:" + re.escape(_HOME_PRE) + r"|" + re.escape(_USERS_PRE) + r")[^/\s\"']+")
 _LEAK_RE = re.compile(re.escape(_HOME_PRE) + r"|" + re.escape(_USERS_PRE))
+# Wine and Windows tools write home paths with backslashes (Z:\home\x), doubled inside JSON strings.
+# Wine writes C:\users\<name> in lower case; a name segment ends at either slash.
+_WIN_HOME_RE = re.compile(r"\\{1,2}(?i:home|users)\\{1,2}[^\\/\s\"']+")
+_WIN_LEAK_RE = re.compile(r"\\{1,2}(?i:home|users)\\{1,2}")
+
+
+def _login_names():
+    """The packing user's login name; it also shows up outside paths (ls -l owner columns, ps output)."""
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return []
+    return [name] if len(name) >= 3 else []
+
+
+def _names_re(names):
+    if not names:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(n) for n in names) + r")(?![A-Za-z0-9_])")
+
+
+_NAME_RE = _names_re(_login_names())
+
+# A device's own ID as rocminfo prints it ("Uuid: GPU-<16 hex digits>"); rocminfo's placeholders (GPU-XX, CPU-XX)
+# are not hex and stay. The archive check of 2026-12-02 found one in a rocminfo log.
+_DEVICE_ID_RE = re.compile(r"\b(GPU|CPU)-[0-9A-Fa-f]{8,}\b")
+
+# Private names (other local projects, the private repo) with their placeholders, from --private-names FILE. They are
+# kept out of this script so that publishing it does not publish them. Matched as whole names, any case.
+_PRIVATE = []
+
+
+def set_private_names(pairs):
+    global _PRIVATE
+    _PRIVATE = [(re.compile(r"(?i)(?<![A-Za-z0-9_])" + re.escape(n) + r"(?![A-Za-z0-9_])"), ph) for n, ph in pairs]
+
+
+def load_private_names(path):
+    """Read `name=placeholder` lines (blank lines and # comments skipped). A placeholder must not contain a name."""
+    pairs = []
+    with open(path, encoding="utf-8") as fh:
+        for no, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, sep, ph = (x.strip() for x in line.partition("="))
+            if not sep or len(name) < 3 or not ph:
+                raise ValueError(f"{path}:{no}: want name=placeholder with a name of 3 or more characters")
+            pairs.append((name, ph))
+    for _, ph in pairs:
+        for n, _ in pairs:
+            if n.lower() in ph.lower():
+                raise ValueError(f"{path}: placeholder {ph!r} contains the private name {n!r}")
+    return pairs
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
 _RUN_PATH_RE = re.compile(r"\b((?:runs|afk-r\d+)/[A-Za-z0-9_./<>-]+)")
@@ -56,7 +111,12 @@ def scrub(text):
     """Replace any home-directory prefix with <home>."""
     if not isinstance(text, str):
         return text
-    return _HOME_RE.sub("<home>", text)
+    text = _WIN_HOME_RE.sub("<home>", _HOME_RE.sub("<home>", text))
+    if _NAME_RE is not None:
+        text = _NAME_RE.sub("<user>", text)
+    for rx, ph in _PRIVATE:
+        text = rx.sub(ph, text)
+    return _DEVICE_ID_RE.sub(r"\1-<device-id>", text)
 
 
 def scrub_tree(value):
@@ -72,7 +132,11 @@ def scrub_tree(value):
 
 def has_home_leak(text):
     """Return True if text contains a raw home-directory path prefix."""
-    return bool(_LEAK_RE.search(text))
+    if _LEAK_RE.search(text) or _WIN_LEAK_RE.search(text):
+        return True
+    if any(rx.search(text) for rx, _ in _PRIVATE) or _DEVICE_ID_RE.search(text):
+        return True
+    return _NAME_RE is not None and bool(_NAME_RE.search(text))
 
 
 def _sha256_bytes(data):
@@ -364,19 +428,30 @@ def _collect_run_files(run_dir, exclude_dirs=(), exclude_names=(), exclude_top=(
     return items
 
 
+def _leak_in_bytes(data):
+    """Leak check on any bytes, not only valid UTF-8: a byte-for-byte (latin-1) view finds ASCII paths and the login
+    name in text with a stray non-UTF-8 byte or in binary files, and two UTF-16LE views find what Windows tools write."""
+    views = [data.decode("latin-1")]
+    if b"\x00" in data:
+        views += [data[i:].decode("utf-16-le", errors="ignore") for i in (0, 1)]
+    return any(has_home_leak(v) for v in views)
+
+
 def _read_archived_bytes(path, scrub_text=True):
-    """Read file bytes for archiving; when scrub_text is True, scrub home prefixes in UTF-8 text."""
+    """Read file bytes for archiving; when scrub_text is True, scrub home prefixes in text. Text that is not valid
+    UTF-8 is scrubbed through latin-1, which keeps every other byte as it was. Binary files (with NUL bytes) are never
+    rewritten; a leak in one makes pack_run refuse the bundle."""
     with open(path, "rb") as fh:
         raw = fh.read()
     if not scrub_text or b"\x00" in raw:
         return raw
     try:
-        text = raw.decode("utf-8")
+        text, enc = raw.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
-        return raw
+        text, enc = raw.decode("latin-1"), "latin-1"
     if not has_home_leak(text):
         return raw
-    return scrub(text).encode("utf-8")
+    return scrub(text).encode(enc)
 
 
 def _collect_live_env_manifest(repo):
@@ -436,13 +511,9 @@ def pack_run(run_dir, out_dir, repo=None, name=None, live_manifest=True, exclude
             with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
                 for rel, full in items:
                     data = _read_archived_bytes(full, scrub_text=scrub_text)
-                    if b"\x00" not in data:
-                        try:
-                            if has_home_leak(data.decode("utf-8")):
-                                sys.stderr.write(f"archive_runs: refused to pack unscrubbed home path in {rel}\n")
-                                return 1
-                        except UnicodeDecodeError:
-                            pass
+                    if _leak_in_bytes(data):
+                        sys.stderr.write(f"archive_runs: refused to pack unscrubbed home path in {rel}\n")
+                        return 1
                     sz = len(data)
                     total_bytes += sz
                     sha = _sha256_bytes(data)
@@ -607,13 +678,9 @@ def verify_bundle(out_dir=None, name=None, checksums_path=None):
                     sys.stderr.write(f"verify FAIL: unreadable tar member {mname!r}\n")
                     return 1
                 data = fh.read()
-                if b"\x00" not in data:
-                    try:
-                        if has_home_leak(data.decode("utf-8")):
-                            sys.stderr.write(f"verify FAIL: home-path leak inside tar member {mname!r}\n")
-                            return 1
-                    except UnicodeDecodeError:
-                        pass
+                if _leak_in_bytes(data):
+                    sys.stderr.write(f"verify FAIL: home-path leak inside tar member {mname!r}\n")
+                    return 1
                 seen_tar[mname] = (len(data), _sha256_bytes(data))
     except (OSError, tarfile.TarError, EOFError, gzip.BadGzipFile) as exc:
         sys.stderr.write(f"verify FAIL: corrupt tar.gz archive: {exc}\n")
@@ -847,6 +914,115 @@ def self_test():
             "deliberate break 3d (raw home path injected in tar member): verify returns nonzero (RED)",
         )
 
+        # 3e. Forms the first scrubber missed in a real bundle: Wine paths with single and JSON-doubled backslashes,
+        # and the login name in an `ls -l` owner column. A fake name stands in for the real one.
+        global _NAME_RE
+        saved_name_re = _NAME_RE
+        _NAME_RE = _names_re(["alicetest"])
+        try:
+            bs = "\\"
+            forms = [
+                "path Z:" + bs + "home" + bs + "alicetest" + bs + "game.exe",
+                '"exe": "Z:' + bs * 2 + "home" + bs * 2 + "alicetest" + bs * 2 + 'game.exe"',
+                "drwxr-xr-x 1 alicetest alicetest 0 Dec  1 fsr",
+            ]
+            for f in forms:
+                check(has_home_leak(f), f"leak detector flags {f!r}")
+                out = scrub(f)
+                check("alicetest" not in out and not has_home_leak(out), f"scrub removes it: {out!r}")
+            check(scrub("malicetest2 alicetest_x") == "malicetest2 alicetest_x", "login-name scrub matches whole names only")
+            # Another machine's name (not the login name): only the path pattern can catch it.
+            for f, want in [("C:" + bs + "users" + bs + "bobtest" + bs + "AppData", "C:<home>" + bs + "AppData"),
+                            ("Z:" + bs + "home" + bs + "bobtest/Projects/log.txt", "Z:<home>/Projects/log.txt")]:
+                check(has_home_leak(f) and scrub(f) == want and not has_home_leak(scrub(f)),
+                      f"lower-case and mixed-slash Wine homes: {f!r} -> {scrub(f)!r}")
+            old_scrub = lambda t: _HOME_RE.sub("<home>", t)
+            check(has_home_leak(old_scrub(forms[1])) and has_home_leak(old_scrub(forms[2])),
+                  "deliberate break 3e (first scrubber, forward-slash paths only): Wine path and owner column survive (RED)")
+            name_run = os.path.join(tmp, "namerun")
+            name_arc = os.path.join(tmp, "namearc")
+            os.makedirs(name_run, exist_ok=True)
+            with open(os.path.join(name_run, "cell.log"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(forms) + "\n")
+            packed = pack_run(name_run, name_arc, repo=None, name="names", live_manifest=False, scrub_text=True) == 0
+            members_clean = False
+            if packed:
+                with tarfile.open(os.path.join(name_arc, "names.tar.gz"), "r:gz") as tf_in:
+                    blob = b"".join(tf_in.extractfile(m).read() for m in tf_in.getmembers() if m.isfile())
+                members_clean = b"alicetest" not in blob and b"home" + bs.encode() not in blob
+            check(packed and members_clean and verify_bundle(out_dir=name_arc, name="names") == 0,
+                  "pack_run scrubs Wine paths and the login name, and verify passes (GREEN)")
+            # Files that are not clean UTF-8: a stray byte is scrubbed through latin-1; binary is refused.
+            for tag, payload, want_packed in [
+                ("latin", b"\xff\xfe log " + _HOME_PRE.encode() + b"alicetest/x\n", True),
+                ("binary", b"\x00\x01" + _HOME_PRE.encode() + b"alicetest/x\x00", False),
+                ("utf16", ("Z:" + bs + "home" + bs + "alicetest" + bs + "x").encode("utf-16-le"), False),
+            ]:
+                b_run = os.path.join(tmp, "bytes-" + tag)
+                b_arc = os.path.join(tmp, "bytesarc-" + tag)
+                os.makedirs(b_run, exist_ok=True)
+                with open(os.path.join(b_run, "cell.bin"), "wb") as fh:
+                    fh.write(payload)
+                rc = pack_run(b_run, b_arc, repo=None, name="b", live_manifest=False, scrub_text=True)
+                ok_bytes = (rc == 0) == want_packed
+                if want_packed and rc == 0:
+                    with tarfile.open(os.path.join(b_arc, "b.tar.gz"), "r:gz") as tf_in:
+                        blob = b"".join(tf_in.extractfile(m).read() for m in tf_in.getmembers() if m.isfile())
+                    ok_bytes = b"alicetest" not in blob and b"\xff\xfe" in blob and verify_bundle(out_dir=b_arc, name="b") == 0
+                check(ok_bytes, f"non-UTF-8 member ({tag}): " + ("scrubbed, other bytes kept" if want_packed else "pack refused"))
+        finally:
+            _NAME_RE = saved_name_re
+
+        # Private names (--private-names): other local projects' names are replaced in members, whole names only,
+        # any case; a bundle that still holds one fails verify. Fake names stand in for the real ones.
+        global _PRIVATE
+        saved_private = _PRIVATE
+        try:
+            pn_file = os.path.join(tmp, "private-names.txt")
+            with open(pn_file, "w", encoding="utf-8") as fh:
+                fh.write("# test names\nfooproj=<proj-a>\nbar-lab=<proj-b>\n")
+            set_private_names(load_private_names(pn_file))
+            text = "lock " + "<home>/Projects/fooproj/x.lock; FooProj thread; src bar-lab-wt; xfooproj kept\n"
+            want = "lock <home>/Projects/<proj-a>/x.lock; <proj-a> thread; src <proj-b>-wt; xfooproj kept\n"
+            check(scrub(text) == want and has_home_leak(text) and not has_home_leak(scrub(text)),
+                  f"private names replaced, whole names only, any case: {scrub(text)!r}")
+            pr_run = os.path.join(tmp, "privrun")
+            pr_arc = os.path.join(tmp, "privarc")
+            os.makedirs(pr_run, exist_ok=True)
+            with open(os.path.join(pr_run, "cell.log"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            ok = pack_run(pr_run, pr_arc, repo=None, name="priv", live_manifest=False, scrub_text=True) == 0
+            if ok:
+                with tarfile.open(os.path.join(pr_arc, "priv.tar.gz"), "r:gz") as tf_in:
+                    blob = b"".join(tf_in.extractfile(m).read() for m in tf_in.getmembers() if m.isfile())
+                ok = b"fooproj" not in blob.lower().replace(b"xfooproj", b"") and b"bar-lab" not in blob
+            check(ok and verify_bundle(out_dir=pr_arc, name="priv") == 0,
+                  "pack_run replaces private names and verify passes (GREEN)")
+            # Deliberate break 5: pack without the names, then verify with them -> verify RED.
+            set_private_names([])
+            raw_arc = os.path.join(tmp, "privarc-raw")
+            packed_raw = pack_run(pr_run, raw_arc, repo=None, name="priv", live_manifest=False, scrub_text=True) == 0
+            set_private_names(load_private_names(pn_file))
+            check(packed_raw and verify_bundle(out_dir=raw_arc, name="priv") != 0,
+                  "deliberate break 5 (packed without --private-names): verify with them fails (RED)")
+            bad = os.path.join(tmp, "bad-names.txt")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("fooproj=<fooproj-x>\n")
+            try:
+                load_private_names(bad)
+                refused = False
+            except ValueError:
+                refused = True
+            check(refused, "a placeholder that contains its own name is refused")
+        finally:
+            _PRIVATE = saved_private
+
+        # Device IDs: rocminfo's unique GPU UUID is replaced and counts as a leak; its placeholders are kept.
+        dev = "  Uuid:                    GPU-" + "0a1b2c3d4e5f6789\n  Uuid: GPU-XX\n  Uuid: CPU-XX\n"
+        want_dev = "  Uuid:                    GPU-<device-id>\n  Uuid: GPU-XX\n  Uuid: CPU-XX\n"
+        check(scrub(dev) == want_dev and has_home_leak(dev) and not has_home_leak(scrub(dev)),
+              f"device IDs replaced, rocminfo placeholders kept: {scrub(dev)!r}")
+
         # Deliberate break 4: remove a member from tar (and update manifest archive hash + sums) -> verify RED
         buf = io.BytesIO()
         with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
@@ -891,13 +1067,21 @@ def main(argv):
     pp.add_argument("--exclude", action="append", default=[], help="top-level file or directory name inside --run-dir to exclude (repeatable)")
     pp.add_argument("--no-scrub-text", action="store_true", help="refuse instead of scrubbing home paths in UTF-8 text members")
     pp.add_argument("--no-live-manifest", action="store_true", help="skip live env_manifest.py collection (CPU-only)")
+    pp.add_argument("--private-names", help="file of name=placeholder lines: names to replace (and then refuse) in every member")
 
     pv = sub.add_parser("verify", help="verify bundle SHA256SUMS, manifest, and tar inventory")
     pv.add_argument("--out-dir", help="directory holding bundle files")
     pv.add_argument("--name", help="bundle base name")
     pv.add_argument("--checksums", help="path to <name>.SHA256SUMS")
+    pv.add_argument("--private-names", help="file of name=placeholder lines: any name left in the bundle fails verify")
 
     args = p.parse_args(argv)
+    if getattr(args, "private_names", None):
+        try:
+            set_private_names(load_private_names(args.private_names))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if args.self_test:
         return self_test()
     if args.cmd == "manifest":

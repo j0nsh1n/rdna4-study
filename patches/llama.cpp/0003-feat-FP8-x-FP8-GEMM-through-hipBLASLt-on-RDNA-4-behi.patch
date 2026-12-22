@@ -1,0 +1,212 @@
+From 55df7a0739f414430d4127f279248a6642340c23 Mon Sep 17 00:00:00 2001
+From: Jonathan Shin <85975340+j0nsh1n@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:23:59 -0800
+Subject: [PATCH 3/6] feat: FP8 x FP8 GEMM through hipBLASLt on RDNA 4 behind
+ route b0 (B0-2)
+
+Only fix needed at stitch: include <cinttypes> for PRId64.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fp8.cu | 142 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 115 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fp8.cu b/ggml/src/ggml-cuda/fp8.cu
+index c78bbb5ad..0efda80c3 100644
+--- a/ggml/src/ggml-cuda/fp8.cu
++++ b/ggml/src/ggml-cuda/fp8.cu
+@@ -1,6 +1,12 @@
+ #include "fp8.cuh"
++#include "mmvf.cuh"
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
++#include <cinttypes>
++#include <map>
++#include <mutex>
++#include <tuple>
++
++#if defined(GGML_CUDA_HAS_CUBLASLT)
+ 
+ struct fp8_abs_src {
+     const float * x;
+@@ -64,7 +70,11 @@ static __global__ void quantize_fp8_e4m3(
+     const int64_t i2 = tmp % ne2;
+     const int64_t i3 = tmp / ne2;
+ 
+-    const float d = *amax > 0.0f ? *amax / 448.0f : 1.0f;
++    float d = *amax / 448.0f;
++    if (!(d > 0.0f)) {
++        // a denormal amax can round amax/448 to zero, which would scale every activation to inf
++        d = 1.0f;
++    }
+     y[i] = ggml_cuda_fp32_to_f8_e4m3(x[i0 + i1*s1 + i2*s2 + i3*s3] / d);
+     if (i == 0) {
+         *scale = d;
+@@ -85,11 +95,77 @@ static void fp8_destroy_matmul(
+     CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
+ }
+ 
++// A heuristic result depends only on the shape and on whether the weights carry a scale; the scale values themselves
++// change per call and stay out of the key. Rejections are cached too, so a shape that does not fit is not queried again.
++struct fp8_heuristic {
++    bool accepted;
++    cublasLtMatmulHeuristicResult_t result;
++};
++
++static std::mutex fp8_heuristic_mutex;
++static std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t, bool>, fp8_heuristic> fp8_heuristic_cache;
++static bool fp8_matmul_logged = false;
++
++static bool fp8_matmul_heuristic(
++        ggml_backend_cuda_context & ctx, cublasLtMatmulDesc_t op_desc, cublasLtMatrixLayout_t a_desc,
++        cublasLtMatrixLayout_t b_desc, cublasLtMatrixLayout_t d_desc, const bool has_weight_scale, const int64_t k,
++        const int64_t m, const int64_t n, const int64_t batch_count, const int64_t stride_a,
++        const uint64_t workspace_size, cublasLtMatmulHeuristicResult_t * heuristic) {
++    const auto key = std::make_tuple(ctx.device, k, m, n, batch_count, stride_a, has_weight_scale);
++
++    bool accepted = false;
++    {
++        std::lock_guard<std::mutex> lock(fp8_heuristic_mutex);
++        const auto it = fp8_heuristic_cache.find(key);
++        if (it != fp8_heuristic_cache.end()) {
++            if (!it->second.accepted) {
++                return false;
++            }
++            *heuristic = it->second.result;
++            return true;
++        }
++
++        cublasLtMatmulPreference_t preference;
++        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
++#if defined(GGML_USE_HIP)
++        // hipBLASLt searches with no workspace unless it is told about one, which rules out the split-k algorithms.
++        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
++            preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size, sizeof(workspace_size)));
++#endif
++        cublasLtMatmulHeuristicResult_t result = {};
++        int returned = 0;
++        const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
++            ctx.cublaslt_handle(), op_desc, a_desc, b_desc, d_desc, d_desc, preference, 1, &result, &returned);
++        CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(preference));
++
++        accepted = status == CUBLAS_STATUS_SUCCESS && returned > 0 && result.state == CUBLAS_STATUS_SUCCESS &&
++            result.workspaceSize <= workspace_size;
++        fp8_heuristic_cache[key] = fp8_heuristic{ accepted, result };
++        if (accepted) {
++            *heuristic = result;
++        }
++    }
++
++    if (!accepted) {
++        GGML_LOG_WARN("%s: no FP8 x FP8 GEMM algorithm for k = %" PRId64 ", m = %" PRId64 ", n = %" PRId64 "\n",
++            __func__, k, m, n);
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_cuda_mul_mat_fp8(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const ggml_tensor * weight_scale) {
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    if (!fp8_mma_hardware_available(cc) || src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 ||
++#if defined(GGML_USE_HIP)
++    // Up to MMVF_MAX_BATCH_SIZE columns the matrix-vector kernel is faster and must keep the work.
++    const bool device_ok = GGML_CUDA_CC_IS_RDNA4(cc) && src1->ne[1] > MMVF_MAX_BATCH_SIZE &&
++        ggml_cuda_fp8_route() == ggml_fp8_route::B0;
++#else
++    const bool device_ok = fp8_mma_hardware_available(cc);
++#endif
++    if (!device_ok || src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 ||
+             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || src0->ne[0] % 16 != 0 || src0->ne[1] % 16 != 0 ||
+             src0->nb[0] != sizeof(uint8_t) || src0->nb[1] != (size_t) src0->ne[0] || src1->nb[0] != sizeof(float) ||
+             !ggml_cuda_is_aligned(src0, 16) || !ggml_cuda_is_aligned(dst, 16)) {
+@@ -110,20 +186,6 @@ bool ggml_cuda_mul_mat_fp8(
+     ggml_cuda_pool_alloc<float> src1_scale(ctx.pool(), 1);
+     ggml_cuda_pool_alloc<float> src1_amax(ctx.pool(), 1);
+ 
+-    const fp8_abs_src abs_src = {
+-        (const float *) src1->data, ne10, ne11, ne12,
+-        (int64_t) (nb11 / sizeof(float)), (int64_t) (nb12 / sizeof(float)), (int64_t) (nb13 / sizeof(float))
+-    };
+-    const int reduce_blocks = std::min<int64_t>((ne_src1 + 255)/256, 1024);
+-    ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), reduce_blocks);
+-    fp8_amax_partials<<<reduce_blocks, 256, 0, stream>>>(abs_src, ne_src1, reduce_tmp.ptr);
+-    fp8_amax_final<<<1, 256, 0, stream>>>(reduce_tmp.ptr, reduce_blocks, src1_amax.ptr);
+-
+-    quantize_fp8_e4m3<<<(ne_src1 + 255)/256, 256, 0, stream>>>(
+-        (const float *) src1->data, src1_fp8.ptr, src1_amax.ptr, src1_scale.ptr, ne10, ne11, ne12, ne_src1,
+-        nb11 / sizeof(float), nb12 / sizeof(float), nb13 / sizeof(float));
+-    CUDA_CHECK(cudaGetLastError());
+-
+     cublasLtMatmulDesc_t op_desc;
+     cublasLtMatrixLayout_t a_desc;
+     cublasLtMatrixLayout_t b_desc;
+@@ -166,20 +228,38 @@ bool ggml_cuda_mul_mat_fp8(
+         fp8_set_batch(d_desc, batch_count, ne0*n);
+     }
+ 
+-    // TODO: Allow workspace in the heuristic search for potential performance gains.
+-    // cuBLASLt takes caller-owned workspace per matmul call.
+-    cublasLtMatmulPreference_t preference;
+-    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
++#if defined(GGML_USE_HIP)
++    // hipBLASLt takes caller-owned workspace, so the per-stream cuBLAS buffer is needed; the handle allocates it on
++    // first use. Work on one stream is serialised, so sharing it with hipBLAS is fine.
++    ctx.cublas_handle();
++    void * const workspace = ctx.cublas_workspaces[ctx.device][ctx.curr_stream_no];
++    const uint64_t workspace_size = workspace != nullptr ? ctx.cublas_workspace_sizes[ctx.device] : 0;
++#else
++    void * const workspace = nullptr;
++    const uint64_t workspace_size = 0;
++#endif
++
+     cublasLtMatmulHeuristicResult_t heuristic;
+-    int returned = 0;
+-    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
+-        ctx.cublaslt_handle(), op_desc, a_desc, b_desc, d_desc, d_desc, preference, 1, &heuristic, &returned);
+-    CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(preference));
+-    if (status != CUBLAS_STATUS_SUCCESS || returned == 0) {
++    if (!fp8_matmul_heuristic(ctx, op_desc, a_desc, b_desc, d_desc, weight_scale != nullptr, ne00, ne01, n,
++            batch_count, stride_a, workspace_size, &heuristic)) {
+         fp8_destroy_matmul(op_desc, a_desc, b_desc, d_desc);
+         return false;
+     }
+ 
++    const fp8_abs_src abs_src = {
++        (const float *) src1->data, ne10, ne11, ne12,
++        (int64_t) (nb11 / sizeof(float)), (int64_t) (nb12 / sizeof(float)), (int64_t) (nb13 / sizeof(float))
++    };
++    const int reduce_blocks = std::min<int64_t>((ne_src1 + 255)/256, 1024);
++    ggml_cuda_pool_alloc<float> reduce_tmp(ctx.pool(), reduce_blocks);
++    fp8_amax_partials<<<reduce_blocks, 256, 0, stream>>>(abs_src, ne_src1, reduce_tmp.ptr);
++    fp8_amax_final<<<1, 256, 0, stream>>>(reduce_tmp.ptr, reduce_blocks, src1_amax.ptr);
++
++    quantize_fp8_e4m3<<<(ne_src1 + 255)/256, 256, 0, stream>>>(
++        (const float *) src1->data, src1_fp8.ptr, src1_amax.ptr, src1_scale.ptr, ne10, ne11, ne12, ne_src1,
++        nb11 / sizeof(float), nb12 / sizeof(float), nb13 / sizeof(float));
++    CUDA_CHECK(cudaGetLastError());
++
+     const float alpha = 1.0f;
+     const float beta = 0.0f;
+     for (int64_t i3 = 0; i3 < n_calls; ++i3) {
+@@ -187,7 +267,15 @@ bool ggml_cuda_mul_mat_fp8(
+         const uint8_t * b = src1_fp8.ptr + i3*ne12*ne11*ne10;
+         float * d = (float *) ((char *) dst->data + i3*dst->nb[3]);
+         CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), op_desc, &alpha, a, a_desc, b, b_desc,
+-            &beta, d, d_desc, d, d_desc, &heuristic.algo, nullptr, 0, stream));
++            &beta, d, d_desc, d, d_desc, &heuristic.algo, workspace, (size_t) workspace_size, stream));
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(fp8_heuristic_mutex);
++        if (!fp8_matmul_logged) {
++            fp8_matmul_logged = true;
++            GGML_LOG_INFO("%s: FP8 x FP8 GEMM through cuBLASLt/hipBLASLt\n", __func__);
++        }
+     }
+ 
+     fp8_destroy_matmul(op_desc, a_desc, b_desc, d_desc);
+-- 
+2.56.1
+

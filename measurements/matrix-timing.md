@@ -344,9 +344,10 @@ other alone - together) / the smaller of the two (1: fully hidden, 0 or less: ad
   instructions (64, 128, 256 cycles) and waited for after it: chain mm4: together 90, chain alone 64, sum 150; chain mm8: together 154, chain alone 128, sum 214; chain mm16: together 282, chain alone 256, sum 342 cycles per block. The loads progress while the matrix
   chain runs: the total is the longer of the two plus 4 cycles when the loads take longer, and the chain plus 26
   cycles when the chain takes longer. With the wait before the chain: 168 (= 86 + 64 + 18). INFERRED: the arrival
-  of load data costs the wave 12 to 26 cycles of issue (the same 12 to 18 cycles appear for the first vector or
-  matrix instruction after any `s_wait_loadcnt`: 4 V_NOPs then the loads cost 104 against 86 + 4); the mechanism
-  is not established.
+  of load data costs the wave 12 to 26 cycles in the timed pattern; the mechanism is not established. A separate
+  blocking-wait trace shows that the first VALU after a wake issues at once and that a following non-VALU, non-nop
+  instruction pays the delay. That trace does not explain the non-blocking mm4, mm8 and mm16 rows, because those
+  rows and the data-already-back control were not traced.
 
 ### 8a. What the cost around a load wait depends on (timing leftovers, `tim_wait`)
 
@@ -375,16 +376,22 @@ matrix instruction). Run `runs/20261117T175731Z-timing/`, MEASURED; 1 of 2,610 s
 
 - The charge appears only when the wave actually slept in `s_wait_loadcnt` or `s_wait_dscnt` (`tim_wait_charge`
   verdict). It does not depend on how many loads were outstanding (1, 4, 16), on LDS against global, or on whether the
-  next instruction reads the loaded register. It is paid by the first vector-ALU or matrix instruction after the
-  wake, wherever that comes (16 cycles of `s_nop` before it do not hide it), and once (4 FMAs pay it once). Scalar
-  `s_nop` and memory instructions do not pay it; a scalar ALU instruction pays about half, and an FMA after it pays
-  the rest. It is not a general cost of leaving and re-entering the SIMD: `s_sleep` and a barrier cost nothing.
-- So the mechanism, INFERRED: a wave woken by returning load data must have its vector (and scalar ALU) issue
-  re-enabled after the return is written into its registers, which takes about 15 cycles for the vector ALU and 18
-  for the matrix unit; a wave that did not sleep finds the return already absorbed. The arrival of data while the
-  vector or matrix unit is busy (the second table's last rows) costs the unit about the same: 19 cycles under FMAs,
-  26 under matrix instructions, a little more for 4 separate returns. Which result would have contradicted it: a
-  charge after `s_sleep` or after a wait that did not block, or a charge that hides behind 16 cycles of `s_nop`.
+  next instruction reads the loaded register. The differential counter method correctly assigns about 15 cycles to
+  a pattern containing a post-wake FMA, but the thread trace locates the delay more precisely. The first FMA issues
+  immediately when the wait ends, and following FMAs issue one cycle apart. The next non-VALU, non-nop instruction,
+  such as a load, `s_wait_loadcnt` or `s_getreg`, is delayed by about 16 cycles. MEASURED in `wait` and `w20` to `w27`.
+- Scalar nops after the FMA mostly overlap the delay. Nops before the FMA do not remove it. Two FMAs still produce
+  one charge. A scalar ALU instruction after the wake pays about 8 cycles. MEASURED. The old counter probe's
+  statement that a following FMA pays the rest only once was not traced in that instruction order. The total-cost
+  rows in section 8a remain valid; placement of the cost on the first VALU instruction's issue does not.
+- So the mechanism remains INFERRED, but the trace changes its description. A wake leaves the vector side in a state
+  that needs about 15 cycles to settle. The returned-data register write is a possible cause. The first VALU
+  instructions still issue, while a later instruction that needs the vector side again can wait. A load needs its
+  address VGPRs; `s_getreg` and the wait need the vector queue to drain. This explains why the delay appears on the
+  next non-VALU, non-nop instruction rather than as a hole before the first FMA.
+- The original total-cost observations remain as previously measured, but the new trace did not retest the
+  data-already-back and `s_sleep` controls with a following load. The old `s_sleep` and barrier stamp results were
+  not re-checked either. The data-arrival costs under busy FMA and matrix streams remain as measured.
 - For a kernel: waiting for loads costs about 15 cycles per wake on top of the latency; issue loads early enough that
   the wave does not block (data already back costs nothing), and expect a little loss when data returns under a
   matrix chain.
@@ -412,9 +419,17 @@ per FP8 instruction for the SIMD with 1 to 16 waves (within 1 %), except the 8-w
 246,000 extra cycles in a 4.2-million-cycle launch, 130 times the card's regular stall, so another process's waves on
 that SIMD, not the clock ramp; `measurements/execution-core.md` item 9). One wave alone already reaches
 that rate, so more waves only help to hide other latencies. Each wave alone sees 16.0 to 16.5 cycles up to 8
-waves. With 16 waves the "own" figure (the slowest wave's difference of medians) is not usable: 49.5 in the main run
-and 2.3 in the lead's rerun; whether the 16 waves interleave is not established (the overlap figure, 8.7 against 8.5
-for one after another, does not show it). The SIMD figure (16.09) reproduces.
+waves. With 16 waves the "own" figure is not a chain speed. The waves' cycle-counter reads after the release
+barrier are not a common start: in one measured repetition, ranks 0 to 2 read at 0, 8 and 16, rank 3 at 9,520,
+rank 9 at 30,254 and ranks 12 to 15 at 13,900. Dividing each wave's end minus that start by 256 produces values
+from 24 to 162, including 49.4 for rank 9. A barrier-start and rank artifact can therefore produce the 49.5 figure.
+The 2.3 figure was not reproduced and remains unexplained. MEASURED stamps; the explanation of 49.5 is INFERRED.
+
+The 16 back-to-back FP16 chains in `q3a` finish strictly in slot order 0 through 15, about 4,100 cycles apart. Their
+SIMD span is 65,786 cycles for 4,096 WMMAs, or 16.06 cycles per WMMA, matching the original 16.09. Neighbouring
+waves mostly do not interleave: the trace has runs of 247 and 32 instructions. In chunked `q3b`, neighbouring waves
+interleave at chunk boundaries in runs of 16 and 1. Its span is 66,958 cycles, or 16.35 per WMMA. MEASURED.
+Start order is not slot order, and late-starting waves issue one or two WMMAs before a long wait. MEASURED.
 
 A method note for lane 1: a span that starts at repetition 1 includes, when waves run one after another, the
 other waves' untimed repetition 0. That inflates the SIMD's cycles per operation by exactly (8n - 1) / (7n) for n
@@ -445,8 +460,15 @@ INFERRED to be the older one):
   the FMA wave 1.9 to 2.7 cycles per FMA (1.88 in the main run, 2.69 in the lead's rerun; 1.0 alone). Only the
   matrix side reproduces, so the split of those 40 cycles between FMAs and idle switching is not established. If
   FMAs could issue during a matrix instruction, both waves would keep close to their alone rates (16 and 1.0). So
-  the FMA wave's work does not proceed during the matrix wave's instructions. What is not separated: whether the
-  vector unit is blocked, or the SIMD's front end simply does not switch waves during a matrix instruction.
+  the FMA wave's work does not proceed during the matrix wave's instructions. The later pair probe separates the
+  two explanations. While an older matrix chain runs, a younger wave's scalar ALU, LDS and global-load work keeps
+  its full alone rate, while every tested VALU-class stream makes almost no progress. The SIMD therefore continues
+  to select the other wave; the vector-issue path is occupied. MEASURED in `pair-2` and its thread traces; the
+  mechanism reading is INFERRED.
+
+  The trace supports an in-order VALU and WMMA queue of about eight entries. A VALU instruction accepted behind
+  queued WMMAs waits its turn. The queue model is INFERRED, and later transcendental-stream tests show that WMMA
+  admission is stricter than taking any free slot.
 - Wave order (leftovers pass, MEASURED, `left_prio`, `runs/20261117T165116Z-leftmat/`): the same placement (one CU-mode group, two waves
   on one SIMD, roles by rank), each wave timed over its own region: the matrix wave 64 x 16 chained FP16
   instructions, the FMA wave 64 x 256 FMAs (16.0 and 1.08 cycles per operation alone; the 0.08 is the loop). 30
@@ -492,25 +514,30 @@ reads before and after the chain only). Run `runs/20261117T175731Z-timing/`, 5 l
 | 8 | 16.384 | 16.390 | 8.055 | 8.062 | the same |
 | 8, youngest wave at `s_setprio 3` | 16.385 | 16.391 | 8.055 | 8.062 | the raised wave first, then oldest first |
 
-- Waves run their matrix chains one after another, not interleaved (INFERRED): the cost per hand-over is constant,
-  105, 106 and 109 cycles at 2, 4 and 8 waves, which fits a serial model, and the waves finish oldest first. The
-  probe does not show it directly: its switch counts exist only in the rows with counter reads (the zeros in the
-  other rows are placeholders), and the finish order has no end times, so two interleaving waves would also finish
-  oldest first. Also with 8 cycles of `s_nop` or a taken branch after every 16 instructions (both run
-  beside the matrix unit) the rows are the same within 0.02 and no wave switched. With a cycle-counter read after
-  every 16 instructions (it costs the wave about 20 cycles) the waves do alternate, 15 to 80 times per repetition,
-  and the read's cost is then partly filled by the other waves: so a counter read inside a chain changes what it
-  measures.
-- A hand-over from one wave's finished chain to the next wave's costs about 106 cycles for FP16 (105, 106, 109 per
-  hand-over at W = 2, 4, 8, from the spans) and about 13 for FP8. Why FP16 costs eight times more is not explained
-  (both forms forward C and finish 2 cycles after issue, item 4).
+- With two waves, back-to-back matrix chains run mostly one after another. A real hand-over from the older wave's
+  last WMMA issue to the younger wave's next issue is 17 to 18 cycles for FP16 and 9 to 10 for FP8. The untraced
+  span's roughly 13-cycle overhead also includes start and end stamps. MEASURED in `m0w2` and `m1w2`.
+- Four-wave back-to-back spans give 22 cycles per hand-over for FP16 and 20 for FP8, against 13 for both at two
+  waves. The growth with wave count is unexplained. MEASURED in the untraced trace-old table.
+- The chunked `tim_mat` pattern behaves differently. Its `s_mov` after every 16 WMMAs leaves a matrix-issue opening,
+  and the younger wave enters one WMMA at each boundary. The older wave runs groups of 16 and the younger runs one,
+  until the older finishes. MEASURED in `m9w2` and `m8w2`.
+- About two WMMAs per interleaved chunk issue 3 cycles late: 19 instead of 16 for FP16, or 11 instead of 8 for the
+  affected FP8 register layout. The sum is 2 delays x 3 cycles x 16 chunks = 96 cycles per extra wave per
+  256-instruction chain. This produces the 103 to 106-cycle figure, not one 106-cycle hand-over. MEASURED.
+- The contrast is not FP16 against FP8 as formats. FP8 shows no 3-cycle delays with `tim_mat`'s register layout but
+  shows them with the other tested layout. MEASURED. An operand or result-forwarding conflict is INFERRED. The
+  register-bank explanation remains a guess.
 - `s_setprio 3` on the youngest wave makes it run first; the rate does not change.
-- What this means for the whole-card loss of item 11 (more than one wave per SIMD loses 1.2 to 2.3 % for FP16, none
-  for FP8): `mat_card`'s waves run their whole loop one after another the same way, so a launch of about 0.17 s
-  holds W - 1 hand-overs per SIMD, about 0.2 us in total, far below 1 % (INFERRED from the per-hand-over cost).
-  Excluded as the cause: interleaving at chunk boundaries (none happens), a broken C forward at every switch
-  (no switches), wave order (`s_setprio` changes the order, not the rate). Not established: what at card level
-  (launch and end of launch with more waves, or something outside one SIMD) costs FP16 the 1 to 2 %.
+- What this means for the whole-card loss of item 11: the earlier arithmetic treated the 106 cycles as one hand-over
+  per 256-instruction chain. The trace instead shows repeated chunk-boundary alternation and about 100 cycles of
+  loss per extra wave per 256 FP16 WMMAs, about 2.5 % of a 4,096-cycle chain. Chunk-boundary switching is therefore
+  a candidate for a loop with the same shape, not an excluded cause. At two waves a back-to-back hand-over is 17 to
+  18 cycles. Four-wave back-to-back spans give 22 cycles per hand-over, which is still small but unexplained.
+  MEASURED in trace-old; application to `mat_card` is INFERRED.
+- `s_setprio` changes which wave goes first, not the SIMD's total rate. The whole-card FP16 loss is still not
+  established because the new trace did not rerun `mat_card` or measure its loop's switching directly. Launch and
+  end-of-launch effects also remain possible.
 
 ## 10. SIMDs of one CU and of different CUs
 
@@ -565,10 +592,10 @@ W = 2, 4, 8: 416.4, 416.0, 415.8. All in the run folder's `mat_card-reg_*.log`.)
   with no time lost at card level. The ratio is not an independent check of the absolute rate; the clock itself is
   cross-checked against `pp_dpm_sclk` (item 12). A and B were constant values in these runs. More waves per SIMD lose 1.2 to 2.3 % of wall
   clock for FP16 and BF16 (not for FP8 and 8-bit, whose clock drops instead, see item 12); the cause is not
-  established. The leftovers pass makes wave switching on one SIMD an unlikely cause (item 9a: the chains look serial, a
-  hand-over costs about 106 cycles, far too rare to matter by the arithmetic of a 256-instruction chain, and
-  `s_setprio` changes nothing); launch and
-  end-of-launch effects of more waves remain the candidate (INFERRED, not tested).
+  established. The later trace shows that scalar instructions between chunks let another wave enter and can add
+  about 100 cycles per extra wave per 256 FP16 WMMAs. Chunk-boundary switching is therefore a candidate for a loop
+  with that shape. Launch and end-of-launch effects also remain candidates. The whole-card probe was not rerun with
+  the trace, so no candidate is established. MEASURED trace; INFERRED application to this whole-card loop.
 - FP8 and 8-bit integer draw more reported power (297 to 337 W, around the 317 W cap figure; the reading is
   scaled down by the power-limit mod) and their clock is 1 to 2 % lower than under FP16 (3.16 to 3.20 against
   3.22 GHz); FP16 reports 241 to 284 W. INFERRED, not shown: the lower clock is the power limit acting.
@@ -732,13 +759,16 @@ Still open:
 - The cost around a load wait (item 8a) is measured in detail; the mechanism (re-enabling issue after a wake) is
   INFERRED. Not reachable (leftovers C plan, MT-5a): it is internal issue logic and item 8a measured everything
   visible.
-- Why a hand-over between waves costs 106 cycles for FP16 and 13 for FP8 (item 9a), and what costs the whole card 1 to
-  2 % with more waves for FP16 (item 11), are not established.
-  Answered in part (leftovers C, MT-5b, `measurements/leftovers-c-b.md`): the hand-over cost goes with the
-  instruction's issue timing, not its type: every dense form with a 16-cycle instruction costs 105 to 110 cycles per
-  hand-over (FP16 into FP32, BF16 into FP32, FP16 into FP16), every 8-cycle form (FP8, BF8, 8-bit integer) 12 to 13,
-  and sparse FP16, also 16 cycles, 76 to 79. MEASURED. Open: why a 16-cycle instruction costs eight times more than
-  an 8-cycle one; chain lengths other than 256 were not run.
+- Leftovers C measured chunk-span overheads of 105 to 110 cycles for dense 16-cycle forms (FP16 into FP32, BF16 into
+  FP32 and FP16 into FP16), 12 to 13 for 8-cycle forms (FP8, BF8 and 8-bit integer), and 76 to 79 for sparse FP16.
+  Those measurements remain. MEASURED in [leftovers-c-b.md](leftovers-c-b.md), MT-5b.
+- The later thread traces cover dense FP16 and FP8 only. At two waves, a back-to-back hand-over is 17 to 18 cycles
+  for FP16 and 9 to 10 for FP8. The roughly 106-cycle FP16 chunk-span figure is 16 boundary losses, with about two
+  WMMAs delayed by 3 cycles at each boundary. FP8 shows the same delay with one register layout and none with
+  `tim_mat`'s layout. MEASURED in trace-old, 2026-12-06.
+- Still open: the cause of the 3-cycle delay, the FP8 register-layout difference, and whether the chunk-boundary
+  explanation covers BF16, FP16 into FP16, BF8, 8-bit integer or sparse FP16. Those forms were not traced. No W = 8
+  trace was analyzed. The whole-card 1 to 2 % FP16 loss also remains open because the whole-card kernel was not traced.
   Answered in part (leftovers C, MT-5c, `measurements/leftovers-c-b.md`): the FP16 loss with 16 waves per SIMD is absent
   in 50 ms launches (-0.2 %) and is 1.0 % at 100 ms and 1.7 % at 200 ms; it is associated with longer launches and a
   higher clock (waves' counter clock 3015, 3114, 3166 MHz), and these bursts do not separate the two. At one wave per
@@ -752,13 +782,16 @@ Still open:
   `v_mov` before every second instruction the cost is 17.5 cycles per block, so a B change right after a matrix
   instruction stays free; the vector instruction's encoding (VOP3 or not) does not matter; a B that overlaps the
   previous one by half costs half a cycle on average (18.5, not explained). MEASURED; the mechanism is open.
-- Wave order beyond three waves of one SIMD, and memory-bound partners (item 9 already shows a load wave neither slows
-  nor is slowed): not tried.
-  Answered in part (leftovers C, MT-7, `measurements/leftovers-c-b.md`): `s_setprio` levels 0 to 3 form a strict order:
-  in all 24 unequal pairs and both arrival orders the higher level runs first, in the normal code object and with the
-  round-robin bit; at equal levels the older wave goes first in the normal object and the matrix wave goes first with
-  the round-robin bit. With three waves (a matrix wave and two FMA waves) the normal object keeps strict age order
-  when nobody is raised. MEASURED (30 of 30 per row); the mechanism is not established.
+- Wave order is now measured for several additional cases. Leftovers C established strict priority order for unequal
+  `s_setprio` levels and age order for three equal-priority waves in the normal object. The 2026-12-06 pair runs show
+  that a younger FMA at priority 1 or 3 takes the pipe from an older priority-0 matrix wave. Two equal-priority FP16
+  matrix waves do not alternate per WMMA: the younger gets bursts of about six near the older wave's loop control.
+  Sixteen back-to-back FP16 matrix waves finish in slot order, although their start order is not slot order. Chunked
+  16-wave chains interleave at chunk boundaries. MEASURED in [leftovers-c-b.md](leftovers-c-b.md), local coissue3
+  runs, `q3a` and `q3b`.
+- Still open: the arbiter's internal mechanism, generalized admission rules for mixed streams, and many-wave cases
+  beyond the tested matrix-only and three-wave patterns. The earlier memory-bound-partner result remains as item 9
+  reported it.
 - Hotspot: whole-card FP8, 8-bit and dual-FMA loads lifted the hotspot from about 55 C to 91-92 C within about one
   second of load (each configuration then cooled to below 60 C in 0.3 s before the next). The highest reading of the
   study was 92 C, below the 95 C stop, but above the 62-82 C the owner noted for full load on this profile. Longer

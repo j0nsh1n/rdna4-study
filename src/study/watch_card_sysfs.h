@@ -110,7 +110,8 @@ inline bool star_line(const std::string & path, std::string & label, int & mhz) 
             }
             char * end = nullptr;
             const long v = std::strtol(p, &end, 10);
-            if (label.empty() || end == p || v <= 0 || v > 100000) {
+            // the deep-sleep level reads "S: 0Mhz *" on an idle card at stock settings; every other level is > 0
+            if (label.empty() || end == p || v < 0 || (v == 0 && label != "S") || v > 100000) {
                 return false;
             }
             mhz = (int) v;

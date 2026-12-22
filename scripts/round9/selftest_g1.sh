@@ -14,6 +14,15 @@
 #      even a broken guard stops at the first `cd`: no sudo, no sysfs write, no GPU job.
 # Usage: scripts/round9/selftest_g1.sh        Exit 0 only if every check passes.
 set -u
+# A signal ignored on entry to a non-interactive shell cannot be trapped (POSIX), so a caller that ignores INT, QUIT or HUP
+# (a background job of a script, nohup, some runners) makes check 4 fail without any fault in g1_lib.sh. Re-exec once with the
+# default dispositions so the result does not depend on the caller. Python itself ignores PIPE and XFSZ at start-up, so those
+# are reset too. G1_SELFTEST_KEEP_SIGNALS=1 skips the re-exec; it is the break (run from a caller that ignores INT, check 4
+# must fail; build/round14-e1/summary.txt).
+if [[ -z ${G1_SELFTEST_SIGRESET:-} && -z ${G1_SELFTEST_KEEP_SIGNALS:-} ]]; then
+    export G1_SELFTEST_SIGRESET=1
+    exec python3 -I -c 'import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGPIPE, signal.SIGXFSZ)]; os.execvp("bash", ["bash"] + sys.argv[1:])' "$0" "$@"
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 t=$repo/build/round9/tmp-selftest-g1

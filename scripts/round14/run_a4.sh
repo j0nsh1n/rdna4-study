@@ -21,7 +21,7 @@ esac
 # shellcheck source=/dev/null
 [[ -r $ROOT/local.env ]] && . "$ROOT/local.env"   # machine settings, git-ignored; see local.env.example
 LOCK=${STUDY_GPU_LOCK:-$ROOT/runs/gpu.lock}
-[[ $LOCK == /* ]] || LOCK=$ROOT/$LOCK   # a relative path is taken from the checkout, as in the other runners
+[[ $LOCK == /* ]] || LOCK=$ROOT/$LOCK   # a relative path is taken from the checkout
 B14=$ROOT/build/round14
 BIN=$B14/bin
 SPV=$B14/spv

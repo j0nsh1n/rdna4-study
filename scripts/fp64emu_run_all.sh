@@ -12,7 +12,7 @@ BAD=0
 job() { # name args...
   local name=$1 rc; shift
   echo "=== $(date +%T) $name: $*" | tee -a $OUT/all.log
-  HIP_VISIBLE_DEVICES=0 flock -w 7200 $LK timeout 900 nice -n 5 build/fp64emu/fp64emu "$@" > $OUT/$name.log 2>&1
+  HIP_VISIBLE_DEVICES=0 flock -w 7200 "$LK" timeout 900 nice -n 5 build/fp64emu/fp64emu "$@" > $OUT/$name.log 2>&1
   rc=$?
   echo "rc=$rc" >> $OUT/$name.log
   tail -n 1 $OUT/$name.log | tee -a $OUT/all.log

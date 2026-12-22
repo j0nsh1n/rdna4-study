@@ -296,6 +296,7 @@ if [[ ${1:-} == __locked ]]; then
         echo "uclk_before=$(uclk_mhz)"
         echo "snap_before=$(snap)"
         echo "mem_cap=$MEM_CAP swap_cap=0"
+        echo "gpu_lock=${GPU_LOCK##*/}"
     } >"$meta"
     echo "clocks before: $(snap)" >>"$log"
     t0=$(date +%s.%N)
@@ -912,6 +913,7 @@ phase_selftest() {
     rc=$?
     st_expect "control-ok" 0 "$rc" "no fault: the job runs, exit 0"
     grep -q "^exit=0" "$ST/c0-control/job-ok.meta" || { echo "  WRONG control-ok: no meta"; ST_FAIL=1; }
+    grep -qx "gpu_lock=lock" "$ST/c0-control/job-ok.meta" || { echo "  WRONG control-ok: the .meta does not name the held lock"; ST_FAIL=1; }
     grep -q "memory clock 1408" "$ST/c0-control/summary.md" || { echo "  WRONG control-ok: summary lacks the memory clock"; ST_FAIL=1; }
 
     # break 1r: the driver logs a reset during the job: this job is marked, the next one is not run

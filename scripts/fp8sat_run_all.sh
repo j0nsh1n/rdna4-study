@@ -2,7 +2,10 @@
 # N17: run every shader on one driver, each job under the shared GPU lock. Usage: fp8sat_run_all.sh <tag> [env assignments...]
 # tag names the output folder runs/fp8sat/<tag>. Refuses to start while a game (wine/proton/gamescope/.exe) runs.
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
-[[ $# -ge 1 ]] || { echo "usage: $0 <tag> [env assignments...]" >&2; exit 2; }
+usage() { echo "usage: $0 <tag> [NAME=value...]   (tag: letters, digits, dot, dash, underscore)" >&2; exit 2; }
+[[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || usage
+# A bare word would become the command that env runs in place of the benchmark.
+for a in "${@:2}"; do [[ $a =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || usage; done
 # shellcheck source=/dev/null
 [[ -r local.env ]] && . ./local.env   # machine settings, git-ignored; see local.env.example
 [[ -x build/fp8sat/fp8sat_run ]] || { echo "build/fp8sat/fp8sat_run is missing: build it first" >&2; exit 2; }

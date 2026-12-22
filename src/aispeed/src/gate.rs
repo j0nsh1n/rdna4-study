@@ -36,7 +36,7 @@ pub const PROC_ROOT: &str = "/proc";
 pub const MEMINFO: &str = "/proc/meminfo";
 pub const CURL: &str = "curl";
 pub const OLLAMA_PS: &str = "http://127.0.0.1:11434/api/ps";
-/// Recorded on every row when the runner's lock is not named in the environment.
+/// Recorded on a row when the runner's `.meta` names no lock.
 pub const LOCK_UNKNOWN: &str = "unknown";
 pub const VENDOR_AMD: &str = "0x1002";
 pub const DEVICE_RX9070XT: &str = "0x7550";
@@ -138,12 +138,18 @@ fn read_trim(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
 
-/// The rig takes no lock itself, so a row can only name the lock the runner says it holds:
-/// the file name of `STUDY_GPU_LOCK`, else `LOCK_UNKNOWN`.
-pub fn lock_slot(configured: Option<&std::ffi::OsStr>) -> String {
-    configured
-        .and_then(|p| Path::new(p).file_name())
-        .map_or_else(|| LOCK_UNKNOWN.into(), |n| n.to_string_lossy().into_owned())
+/// The lock the runner recorded while it held it. The environment is no guide: the runner
+/// also reads `local.env`, which overrides it.
+pub fn lock_slot(meta: &Path) -> String {
+    fs::read_to_string(meta)
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("gpu_lock="))
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| LOCK_UNKNOWN.into())
 }
 
 /// The values a job must find on the card, by plan setting name.
@@ -750,7 +756,7 @@ impl Gate {
             schema: 1,
             run_id: self.run_id.clone(),
             job_name: step.job_name.clone(),
-            lock_slot: lock_slot(std::env::var_os("STUDY_GPU_LOCK").as_deref()),
+            lock_slot: lock_slot(&self.run_dir.join(format!("{}.meta", step.job_name))),
             start_utc: after.started.clone(),
             end_utc: after.ended.clone(),
             arm: arm.label,
@@ -1235,18 +1241,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_slot_names_the_configured_lock_or_unknown() {
-        use std::ffi::OsStr;
-        assert_eq!(
-            lock_slot(Some(OsStr::new("/srv/locks/gpu.lock"))),
-            "gpu.lock"
-        );
-        assert_eq!(
-            lock_slot(Some(OsStr::new("runs/custom.lock"))),
-            "custom.lock"
-        );
-        assert_eq!(lock_slot(Some(OsStr::new(""))), LOCK_UNKNOWN);
-        assert_eq!(lock_slot(None), LOCK_UNKNOWN);
+    fn lock_slot_is_the_lock_the_runner_recorded_or_unknown() {
+        let dir = TempDir::new("lock-slot");
+        let meta = dir.join("job.meta");
+        assert_eq!(lock_slot(&meta), LOCK_UNKNOWN);
+        fs::write(&meta, "uclk_before=1258\nexit=0\n").unwrap();
+        assert_eq!(lock_slot(&meta), LOCK_UNKNOWN);
+        fs::write(&meta, "gpu_lock=\nexit=0\n").unwrap();
+        assert_eq!(lock_slot(&meta), LOCK_UNKNOWN);
+        fs::write(&meta, "uclk_before=1258\ngpu_lock=my gpu.lock\nexit=0\n").unwrap();
+        assert_eq!(lock_slot(&meta), "my gpu.lock");
     }
     use crate::testdir::TempDir;
     use crate::types::ArmLabel;
@@ -2032,7 +2036,7 @@ while [ "$1" != -- ]; do shift; done
 shift
 echo "runner AIS_ROUTE=${AIS_ROUTE-unset}" > "$LLM_RUN/$name.log"
 "$@" >> "$LLM_RUN/$name.log" 2>&1
-printf 'exit=%s thermal_stop=0 guard_lost=0\n' "$?" > "$LLM_RUN/$name.meta"
+printf 'exit=%s thermal_stop=0 guard_lost=0\ngpu_lock=held.lock\n' "$?" > "$LLM_RUN/$name.meta"
 "#;
 
     /// Stands in for a tool or Python: shows who ran, the variables it saw and its arguments.
@@ -2070,6 +2074,7 @@ echo \"args=$*\"
             vram_mib: 0,
         };
         let row = g.base_row(&step, &pre(&g), &after);
+        assert_eq!(row.lock_slot, "held.lock");
         (log, row)
     }
 

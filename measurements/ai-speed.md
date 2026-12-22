@@ -33,7 +33,7 @@ with answer quality held to a stated bar. Local patches only. Speeds are on the 
 
 FP8 stores numbers in 8 bits. BF16 and FP16 use 16 bits. Route b keeps FP8 weights but uses 16-bit activations. Route b0 quantises both weights and activations to FP8.
 
-**Unmodified** and **route off** mean the same patched study binary with the experimental route not selected. That build is `6d3568e31+study-fp8`: upstream 6d3568e31 plus the base diff and the patches in `patches/llama.cpp/`. The base diff already adds the RDNA 3 study's FP8 multiply. Neither term means upstream llama.cpp. READ in `patches/llama.cpp/README.md`.
+**Unmodified** and **route off** mean the same patched study binary with the experimental route not selected. That build is `6d3568e31+study-fp8`: upstream 6d3568e31 plus the base diff and the first patches in `patches/llama.cpp/`. The two arms of a pair always share one build. The route b and GRAPH_OPT rows use patches 0001 to 0006 (`c2fe363ac`), and the BF16 rows add 0007 (`b6286b06c`). Patches 0008 to 0010 came later, and 0009 changes route b, so a build with all of them is not the build measured here. READ in the `build_sha` field of each run's `rows.jsonl`. The base diff already adds the RDNA 3 study's FP8 multiply. Neither term means upstream llama.cpp. READ in `patches/llama.cpp/README.md`.
 
 The profiles are:
 

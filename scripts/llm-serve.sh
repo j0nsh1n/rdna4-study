@@ -18,7 +18,7 @@ R4=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
 PROXY=$R4/build/ai-speed/target-proxy/release/ondemand-proxy
 ROCM_LIB=$HOME/.local/opt/rocm-10.2.0/lib
 BLOCK_LOCK=${LLM_BLOCK_LOCK:-${STUDY_GPU_LOCK:-$R4/runs/gpu.lock}}
-[[ $BLOCK_LOCK == /* ]] || BLOCK_LOCK=$R4/$BLOCK_LOCK   # a relative path is taken from the checkout, as in the runners
+[[ $BLOCK_LOCK == /* ]] || BLOCK_LOCK=$R4/$BLOCK_LOCK   # a relative path is taken from the checkout
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
 
 if [[ -n ${LLM_MODEL:-} ]]; then CHAT=${LLM_CHAT:-llama}; else CHAT=${LLM_CHAT:-qwen4}; fi

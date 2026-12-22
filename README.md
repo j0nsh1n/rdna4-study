@@ -629,7 +629,7 @@ The scripts read `local.env` in the repository root when that file exists. Copy 
 
 | Setting | Purpose |
 |---|---|
-| `STUDY_GPU_LOCK` | Lock file that serializes GPU jobs. The default is `runs/gpu.lock`. Use an absolute path; a relative one is taken from the checkout. |
+| `STUDY_GPU_LOCK` | Lock file that serializes GPU jobs. The default is `runs/gpu.lock`. It must be an absolute path: many runners take a relative one from the folder they are started in, which gives two locks. |
 | `LLM_BUILD_ROOT` | Folder containing the llama.cpp builds and the perplexity text. |
 | `LLM_MODELS` | Folder containing the GGUF models. |
 | `RDNA3_DIR` | Optional: a checkout of the RDNA 3 companion repository, used by `scripts/first-hour.sh`. |

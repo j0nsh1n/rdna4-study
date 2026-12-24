@@ -24,6 +24,8 @@ ROCM_PATH=${ROCM_PATH:-$HOME/.local/opt/rocm}
 HIP_PATH=$ROCM_PATH
 PATH=$ROCM_PATH/bin:$PATH
 export ROCM_PATH HIP_PATH PATH
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 
 # Locked runner: re-entered under flock, so the clocks are read while this job holds the GPU.
 if [[ ${1:-} == __locked ]]; then

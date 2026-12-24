@@ -13,6 +13,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${ROUND13_BUILD_DIR:-$ROOT/build/round13}"
 ROCM_PATH="${ROCM_PATH:-$HOME/.local/opt/rocm}"
 export PATH="$ROCM_PATH/bin:$PATH"
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 
 mkdir -p "$OUT/bin" "$OUT/spv" "$OUT/asm"
 

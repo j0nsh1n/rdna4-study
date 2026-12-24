@@ -38,6 +38,9 @@ compile_spv "$ROOT/src/vk/shaders/gdraw.vert" "$OUT/spv/gdraw_vert.spv"
 compile_spv "$ROOT/src/vk/shaders/gdraw.frag" "$OUT/spv/gdraw_frag.spv"
 cc -O2 -Wall -Wextra -Wno-missing-field-initializers \
   "$ROOT/src/round12/gfx_load.c" -o "$OUT/bin/gfx_load" -lvulkan -lm
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+ROCM_ROOT=$(cd "$(dirname "$(command -v hipcc || echo /usr/bin/hipcc)")/.." && pwd)
+[[ $ROCM_ROOT == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_ROOT/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 hipcc -O3 --offload-arch=gfx1201 -mcumode \
   -DHARNESS_ARCH=\"gfx1201\" \
   "$ROOT/src/round12/hip_wmma_prio.hip" -o "$OUT/bin/hip_wmma_prio"

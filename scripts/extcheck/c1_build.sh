@@ -31,17 +31,17 @@ build() { # tag target opt src compiler [extra flags...]
 }
 for src in "$ROOT/src/study/haz_hazard.hip" "$ROOT/src/study/haz_mask.hip"; do
     for t in gfx1201 gfx1200; do
-        build r101 "$t" O3 "$src" "$R1/bin/hipcc"
-        build r102 "$t" O3 "$src" "$R2/bin/hipcc"
-        build r102 "$t" O1 "$src" "$R2/bin/hipcc"
+        build r101 "$t" O3 "$src" "$R1/bin/hipcc" -isystem "$R1/include"
+        build r102 "$t" O3 "$src" "$R2/bin/hipcc" -isystem "$R2/include"
+        build r102 "$t" O1 "$src" "$R2/bin/hipcc" -isystem "$R2/include"
         build fedora22 "$t" O3 "$src" "$FCXX" "--rocm-path=$R1" -nogpulib -Wno-unused-command-line-argument
     done
 done
 for t in gfx1151 gfx1150; do
     src=$ROOT/src/extcheck/haz_gfx11.hip
-    build r101 "$t" O3 "$src" "$R1/bin/hipcc"
-    build r102 "$t" O3 "$src" "$R2/bin/hipcc"
-    build r102 "$t" O1 "$src" "$R2/bin/hipcc"
+    build r101 "$t" O3 "$src" "$R1/bin/hipcc" -isystem "$R1/include"
+    build r102 "$t" O3 "$src" "$R2/bin/hipcc" -isystem "$R2/include"
+    build r102 "$t" O1 "$src" "$R2/bin/hipcc" -isystem "$R2/include"
     build fedora22 "$t" O3 "$src" "$FCXX" "--rocm-path=$R1" -nogpulib -Wno-unused-command-line-argument
 done
 echo "c1_build summary: ok=$N_OK fail=$N_FAIL expected=$N_EXP"

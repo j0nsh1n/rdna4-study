@@ -25,7 +25,8 @@ if [ "$(avail_gb)" -lt 8 ]; then
 fi
 rm -f "$OUT"/p13_srcsched.hip-*.gfx1201.img
 
-(cd "$OUT" && ~/.local/opt/rocm-10.2.0/bin/hipcc --offload-arch=gfx1201 -mcumode -O3 -std=c++17 \
+(cd "$OUT" && ~/.local/opt/rocm-10.2.0/bin/hipcc -isystem ~/.local/opt/rocm-10.2.0/include \
+    --offload-arch=gfx1201 -mcumode -O3 -std=c++17 \
     -DHARNESS_ARCH='"gfx1201"' --save-temps -o p13_srcsched ../../../src/study/p13_srcsched.hip) \
     2> "$OUT/build.log"
 if [ -s "$OUT/build.log" ]; then

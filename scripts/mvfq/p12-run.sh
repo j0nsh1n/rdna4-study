@@ -13,8 +13,8 @@ HIPCC="${HIPCC:-$ROCM/bin/hipcc}"
 OBJDUMP="${OBJDUMP:-$ROCM/llvm/bin/llvm-objdump}"
 OUT=runs/mvfq/p12
 mkdir -p "$OUT"
-echo "build: $HIPCC --offload-arch=gfx1201 -mcumode -O3 -std=c++17 src/study/p12_net1.hip -o $OUT/p12_net1"
-"$HIPCC" --offload-arch=gfx1201 -mcumode -O3 -std=c++17 -Wall -DHARNESS_ARCH='"gfx1201"' \
+echo "build: $HIPCC -isystem $ROCM/include --offload-arch=gfx1201 -mcumode -O3 -std=c++17 src/study/p12_net1.hip -o $OUT/p12_net1"
+"$HIPCC" -isystem "$ROCM/include" --offload-arch=gfx1201 -mcumode -O3 -std=c++17 -Wall -DHARNESS_ARCH='"gfx1201"' \
     src/study/p12_net1.hip -o "$OUT/p12_net1" 2> "$OUT/build.log" || { cat "$OUT/build.log"; exit 1; }
 if [ -s "$OUT/build.log" ]; then echo "compiler output:"; cat "$OUT/build.log"; fi
 rm -f "$OUT"/p12_net1*.hip-amdgcn-amd-amdhsa--gfx1201 "$OUT"/p12_net1*.host-*

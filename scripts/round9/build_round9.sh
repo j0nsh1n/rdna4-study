@@ -12,6 +12,8 @@ REPO=$(cd "$HERE/../.." && pwd)
 ROCM_PATH=${ROCM_PATH:-$HOME/.local/opt/rocm}
 export ROCM_PATH HIP_PATH=$ROCM_PATH
 export PATH=$ROCM_PATH/bin:$PATH
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 LLVM=$ROCM_PATH/llvm/bin
 OUT=$REPO/build/round9
 PY=(python3 -I)

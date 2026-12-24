@@ -57,7 +57,7 @@ build_hip() { # tag opt target src outfile
         "${HIPCC[$tag]}" --rocm-path="$FROCM" -nogpulib -Wno-unused-command-line-argument -x hip --cuda-device-only \
             -S "-$opt" "--offload-arch=$tgt" "$src" -o "$out" >"$out.log" 2>&1
     else
-        (cd "$OUT" && "${HIPCC[$tag]}" -x hip --cuda-device-only -S "-$opt" "--offload-arch=$tgt" "$src" -o "$out") >"$out.log" 2>&1
+        (cd "$OUT" && "${HIPCC[$tag]}" -isystem "${HIPCC[$tag]%/bin/hipcc}/include" -x hip --cuda-device-only -S "-$opt" "--offload-arch=$tgt" "$src" -o "$out") >"$out.log" 2>&1
     fi
 }
 

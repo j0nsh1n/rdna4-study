@@ -27,6 +27,8 @@ ROCM_PATH=${ROCM_PATH:-$HOME/.local/opt/rocm}
 HIP_PATH=$ROCM_PATH
 PATH=$ROCM_PATH/bin:$PATH
 export ROCM_PATH HIP_PATH PATH
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 LLAMA_DIR=${LLAMA_DIR:-${LLM_BUILD_ROOT:-$HOME/Projects/rdna3-fp8/build}/llama.cpp-latest}
 if [[ -z ${LLAMA_LIB:-} ]]; then
     for d in "$LLAMA_DIR"/build*/bin; do

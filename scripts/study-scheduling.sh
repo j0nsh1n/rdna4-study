@@ -32,6 +32,8 @@ ROCM_PATH=${ROCM_PATH:-$HOME/.local/opt/rocm}
 HIP_PATH=$ROCM_PATH
 PATH=$ROCM_PATH/bin:$PATH
 export ROCM_PATH HIP_PATH PATH PYTHONDONTWRITEBYTECODE=1 HIP_VISIBLE_DEVICES=0 CARD_ARCH=gfx1201
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 
 snap() {
     local drm=$1 hw=$2

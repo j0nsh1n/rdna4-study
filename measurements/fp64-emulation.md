@@ -292,12 +292,21 @@ separately. Speed tables use medians over 15 repetitions. READ from
 [fp64emu.hip](../src/study/fp64emu/fp64emu.hip). The runs did not flush or rotate buffers between repetitions. Host
 padding was not timed. Accuracy uses fixed seeds and a CPU double-double reference.
 
-Build from the repository root (this command was checked to compile on 2026-12-06; the exact flags of the timed
-builds were not recorded):
+Build from the repository root, with `ROCM_PATH` set to the ROCm folder (the exact flags of the timed builds were not
+recorded):
 
 ```
-hipcc -O3 -std=c++17 --offload-arch=gfx1201 src/study/fp64emu/fp64emu.hip -lrocblas -o fp64emu
+hipcc -isystem "$ROCM_PATH/include" -O3 -std=c++17 --offload-arch=gfx1201 src/study/fp64emu/fp64emu.hip -lrocblas -o fp64emu
 ```
+
+**Header note (added 2026-12-24).** The timed builds used Fedora's HIP 7.1.1 headers in `/usr/include/hip`, which
+`hipcc` of ROCm 10.1.0 finds before its own. READ from the preprocessed source for the last build; INFERRED for the
+earlier builds of that day, because the package was installed throughout. Rebuilding both ways changes only the four
+16-moduli `emu_recombine2` kernels, which get 3 or 4 more instructions with the Fedora headers (639 against 635 in the
+smallest). MEASURED on the compiled code, not on the card. The matrix step, both splits and recombine v1 are identical.
+The timings stand for the binaries that ran. If every instruction costs the same, the difference is at most 0.1 % of the
+16.96 ms pipeline. INFERRED. The `-isystem` flag above selects ROCm's own headers. The 2026-12-06 check compiled the
+command without that flag; the command above compiled on 2026-12-24 with ROCm 10.2.0.
 
 This writes `./fp64emu`. Place the binary at `build/fp64emu/fp64emu` before using the runner.
 

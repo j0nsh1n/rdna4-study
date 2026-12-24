@@ -632,6 +632,8 @@ run_gpu_suite() {
         export ROCM_PATH="$rocm_path"
         export HIP_PATH="$rocm_path"
         export PATH="$rocm_path/bin:$PATH"
+        # hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+        [[ $rocm_path == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $rocm_path/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
     fi
     local restore_sentinel="${R10_RESTORE_FAILED:-${R9_RESTORE_FAILED:-}}"
 

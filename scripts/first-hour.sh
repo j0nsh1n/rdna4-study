@@ -22,6 +22,9 @@ set -uo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SELF="$REPO/scripts/first-hour.sh"
 [[ -r $REPO/local.env ]] && . "$REPO/local.env"   # machine settings, git-ignored; see local.env.example
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+ROCM_ROOT=$(cd "$(dirname "$(command -v hipcc || echo /usr/bin/hipcc)")/.." && pwd)
+[[ $ROCM_ROOT == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_ROOT/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 RDNA3=${RDNA3_DIR:-$HOME/Projects/rdna3-fp8}
 LLAMA_UNMOD=$RDNA3/build/llama.cpp-latest
 LLAMA_PATCHED=$RDNA3/build/llama.cpp-latest-patched

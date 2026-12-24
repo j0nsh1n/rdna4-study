@@ -9,6 +9,8 @@ OUT=$ROOT/build/round9
 ROCM_PATH=${ROCM_PATH:-$HOME/.local/opt/rocm}
 PATH=$ROCM_PATH/bin:$PATH
 export ROCM_PATH PATH
+# hipcc searches /usr/include before ROCm's own headers; a distribution's older HIP headers there change the card code
+[[ $ROCM_PATH == /usr ]] || export HIPCC_COMPILE_FLAGS_APPEND="-isystem $ROCM_PATH/include${HIPCC_COMPILE_FLAGS_APPEND:+ $HIPCC_COMPILE_FLAGS_APPEND}"
 mkdir -p "$OUT/spv" "$OUT/bin" "$OUT/tmp"
 rc=0
 for s in r9_prod r9_chase r9_fused r9_evict r9_spin; do
